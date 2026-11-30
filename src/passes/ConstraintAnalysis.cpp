@@ -231,10 +231,15 @@ struct ConstraintAnalysis
       return;
     }
 
-    // The ref must be a local, so we know what is constrained.
-    // TODO: local.tee, fallthrough, etc.
-    auto* get = ref->dynCast<LocalGet>();
-    if (!get) {
+    // The ref must be a local, so we know what is constrained. We can look
+    // through a fallthrough to find that local.get/local.tee.
+    ref = getFallthroughStoppingAtTee(ref);
+    Index index;
+    if (auto* get = ref->dynCast<LocalGet>()) {
+      index = get->index;
+    } else if (auto* tee = ref->dynCast<LocalSet>()) {
+      index = tee->index;
+    } else {
       return;
     }
 
@@ -260,7 +265,7 @@ struct ConstraintAnalysis
         seenRef = true;
       } else if (seenRef) {
         for (auto* set : FindAll<LocalSet>(child).list) {
-          if (set->index == get->index) {
+          if (set->index == index) {
             return;
           }
         }
@@ -693,22 +698,7 @@ struct ConstraintAnalysis
       // opportunity to write any other value while falling through. (And, any
       // local.tee appearing here would have been reached earlier in the
       // traversal, and handled.)
-      auto* value = set->value;
-      while (1) {
-        if (value->is<LocalSet>()) {
-          // We stop at the first tee: we don't need to look any further, and
-          // will just apply that local's values to ourselves, saving repeated
-          // work.
-          break;
-        }
-        auto* next = Properties::getImmediateFallthrough(
-          value, getPassOptions(), *getModule());
-        if (value == next) {
-          break;
-        } else {
-          value = next;
-        }
-      }
+      auto* value = getFallthroughStoppingAtTee(set->value);
 
       // Now that we know the value, check binary action counting limits (see
       // above).
@@ -853,6 +843,25 @@ struct ConstraintAnalysis
     }
 
     return false;
+  }
+
+  // Look through fallthrough values, but stop at the first tee. This is
+  // helpful in this pass as we can just use that local (apply its constraints,
+  // or constrain it) - we don't care about what is written to that local (which
+  // would be handled earlier, if possible).
+  Expression* getFallthroughStoppingAtTee(Expression* value) {
+    while (1) {
+      if (value->is<LocalSet>()) {
+        return value;
+      }
+      auto* next = Properties::getImmediateFallthrough(
+        value, getPassOptions(), *getModule());
+      if (value == next) {
+        return value;
+      } else {
+        value = next;
+      }
+    }
   }
 };
 
