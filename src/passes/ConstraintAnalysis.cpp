@@ -209,11 +209,14 @@ struct ConstraintAnalysis
   // Expression**.
   struct RefAsBox {
     RefAs refAs;
+    LocalGet localGet;
     Expression* referrer;
 
-    RefAsBox(Expression* value) {
+    RefAsBox(Index index, Type type) {
+      localGet.index = index;
+      localGet.type = type;
       refAs.op = RefAsNonNull;
-      refAs.value = value;
+      refAs.value = &localGet;
       referrer = &refAs;
     }
   };
@@ -272,15 +275,9 @@ struct ConstraintAnalysis
       }
     }
 
-    // Valid to optimize. Add a normal action for a RefAs, and otherwise
-    // generate a boxed RefAs to represent this not-RefAs-but-behaving-like-a-
-    // RefAs in our actions.
-    if (curr->is<RefAs>()) {
-      addAction();
-    } else {
-      refAsBoxes.emplace_back(std::make_unique<RefAsBox>(ref));
-      currBasicBlock->contents.actions.push_back(&refAsBoxes.back()->referrer);
-    }
+    // Valid to optimize. Add a boxed RefAs for this.
+    refAsBoxes.emplace_back(std::make_unique<RefAsBox>(index, ref->type));
+    currBasicBlock->contents.actions.push_back(&refAsBoxes.back()->referrer);
   }
 
   void visitRefAs(RefAs* curr) {

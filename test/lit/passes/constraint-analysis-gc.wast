@@ -61,7 +61,7 @@
     )
   )
 
-  ;; CHECK:      (func $non-null-indirect (type $8) (param $a (ref null $A)) (result i32)
+  ;; CHECK:      (func $non-null-indirect (type $6) (param $a (ref null $A)) (result i32)
   ;; CHECK-NEXT:  (if
   ;; CHECK-NEXT:   (ref.is_null
   ;; CHECK-NEXT:    (local.get $a)
@@ -190,7 +190,7 @@
     )
   )
 
-  ;; CHECK:      (func $from-non-null-tee (type $8) (param $a (ref null $A)) (result i32)
+  ;; CHECK:      (func $from-non-null-tee (type $6) (param $a (ref null $A)) (result i32)
   ;; CHECK-NEXT:  (local $b (ref $A))
   ;; CHECK-NEXT:  (local.set $a
   ;; CHECK-NEXT:   (local.tee $b
@@ -246,7 +246,7 @@
     )
   )
 
-  ;; CHECK:      (func $fallthrough-ref-as-non-null (type $8) (param $a (ref null $A)) (result i32)
+  ;; CHECK:      (func $fallthrough-ref-as-non-null (type $6) (param $a (ref null $A)) (result i32)
   ;; CHECK-NEXT:  (local.set $a
   ;; CHECK-NEXT:   (ref.as_non_null
   ;; CHECK-NEXT:    (call $get-nullable)
@@ -434,7 +434,7 @@
     )
   )
 
-  ;; CHECK:      (func $ref-as-non-null-known-null (type $8) (param $a (ref null $A)) (result i32)
+  ;; CHECK:      (func $ref-as-non-null-known-null (type $6) (param $a (ref null $A)) (result i32)
   ;; CHECK-NEXT:  (local.set $a
   ;; CHECK-NEXT:   (ref.null none)
   ;; CHECK-NEXT:  )
@@ -470,8 +470,7 @@
   ;; CHECK-NEXT:   (i32.const 0)
   ;; CHECK-NEXT:   (then
   ;; CHECK-NEXT:    (drop
-  ;; CHECK-NEXT:     (block
-  ;; CHECK-NEXT:      (unreachable)
+  ;; CHECK-NEXT:     (ref.as_non_null
   ;; CHECK-NEXT:      (unreachable)
   ;; CHECK-NEXT:     )
   ;; CHECK-NEXT:    )
@@ -493,7 +492,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-get (type $8) (param $a (ref null $A)) (result i32)
+  ;; CHECK:      (func $struct-get (type $6) (param $a (ref null $A)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.get $A 0
   ;; CHECK-NEXT:    (local.get $a)
@@ -512,7 +511,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-get-known-null (type $8) (param $a (ref null $A)) (result i32)
+  ;; CHECK:      (func $struct-get-known-null (type $6) (param $a (ref null $A)) (result i32)
   ;; CHECK-NEXT:  (local.set $a
   ;; CHECK-NEXT:   (ref.null none)
   ;; CHECK-NEXT:  )
@@ -567,26 +566,49 @@
     )
   )
 
-  ;; CHECK:      (func $struct-get-non-local-get (type $8) (param $a (ref null $A)) (result i32)
+  ;; CHECK:      (func $struct-get-tee-fallthrough (type $6) (param $a (ref null $A)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.get $A 0
-  ;; CHECK-NEXT:    (local.tee $a
-  ;; CHECK-NEXT:     (call $get-nullable)
+  ;; CHECK-NEXT:    (block (result (ref null $A))
+  ;; CHECK-NEXT:     (local.tee $a
+  ;; CHECK-NEXT:      (call $get-nullable)
+  ;; CHECK-NEXT:     )
   ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (i32.const 0)
+  ;; CHECK-NEXT: )
+  (func $struct-get-tee-fallthrough (param $a (ref null $A)) (result i32)
+    ;; We look through the fallthrough to find the local.tee, which we handle.
+    (drop
+      (struct.get $A 0
+        (block (result (ref null $A))
+          (local.tee $a
+            (call $get-nullable)
+          )
+        )
+      )
+    )
+    (ref.is_null
+      (local.get $a)
+    )
+  )
+
+  ;; CHECK:      (func $struct-get-unhandled (type $6) (param $a (ref null $A)) (result i32)
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (struct.get $A 0
+  ;; CHECK-NEXT:    (call $get-nullable)
   ;; CHECK-NEXT:   )
   ;; CHECK-NEXT:  )
   ;; CHECK-NEXT:  (ref.is_null
   ;; CHECK-NEXT:   (local.get $a)
   ;; CHECK-NEXT:  )
   ;; CHECK-NEXT: )
-  (func $struct-get-non-local-get (param $a (ref null $A)) (result i32)
-    ;; The ref is a local.tee of a nullable call, not a bare local.get;
-    ;; trapOnNull does not currently look through fallthroughs.
+  (func $struct-get-unhandled (param $a (ref null $A)) (result i32)
+    ;; If the ref is not something we can handle, we do nothing.
     (drop
       (struct.get $A 0
-        (local.tee $a
-          (call $get-nullable)
-        )
+        (call $get-nullable)
       )
     )
     (ref.is_null
