@@ -236,11 +236,11 @@ struct ConstraintAnalysis
 
     // The ref must be a local, so we know what is constrained. We can look
     // through a fallthrough to find that local.get/local.tee.
-    ref = getFallthroughStoppingAtTee(ref);
+    auto* fallthrough = getFallthroughStoppingAtTee(ref);
     Index index;
-    if (auto* get = ref->dynCast<LocalGet>()) {
+    if (auto* get = fallthrough->dynCast<LocalGet>()) {
       index = get->index;
-    } else if (auto* tee = ref->dynCast<LocalSet>()) {
+    } else if (auto* tee = fallthrough->dynCast<LocalSet>()) {
       index = tee->index;
     } else {
       return;
@@ -274,6 +274,7 @@ struct ConstraintAnalysis
         }
       }
     }
+    assert(seenRef);
 
     // Valid to optimize. Add a boxed RefAs for this.
     refAsBoxes.emplace_back(std::make_unique<RefAsBox>(index, ref->type));
