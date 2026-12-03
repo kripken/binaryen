@@ -18,6 +18,11 @@
 // Optimize functions by lowering Binaryen IR to LLVM 22 IR, running LLVM's
 // middle-end optimization pipeline, and lifting back to Binaryen IR.
 //
+// This also annotates functions with @binaryen.removable.if.unused and
+// @binaryen.idempotent, where LLVM reasons that doing so is valid. Those
+// should be cleaned up with --strip-toolchain-annotations if you do not
+// want those in the final binary.
+//
 
 #include <unordered_map>
 
