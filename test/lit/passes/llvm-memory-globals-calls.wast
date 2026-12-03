@@ -1,7 +1,7 @@
 ;; REQUIRES: llvm-opt
-;; RUN: wasm-opt %s --enable-bulk-memory --enable-multimemory --enable-tail-call --generate-global-effects --llvm -S -o - | filecheck %s
-;; RUN: wasm-opt %s --enable-bulk-memory --enable-multimemory --enable-tail-call --generate-global-effects --fuzz-exec --llvm -o /dev/null
-;; RUN: wasm-opt %s --enable-bulk-memory --enable-multimemory --enable-tail-call --traps-never-happen --generate-global-effects --llvm -S -o - | filecheck %s --check-prefix=TNH
+;; RUN: wasm-opt %s --enable-bulk-memory --enable-multimemory --enable-tail-call --llvm -S -o - | filecheck %s
+;; RUN: wasm-opt %s --enable-bulk-memory --enable-multimemory --enable-tail-call --fuzz-exec --llvm -o /dev/null
+;; RUN: wasm-opt %s --enable-bulk-memory --enable-multimemory --enable-tail-call --traps-never-happen --llvm -S -o - | filecheck %s --check-prefix=TNH
 
 (module
  (type $i32_to_i32 (func (param i32) (result i32)))

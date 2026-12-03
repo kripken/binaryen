@@ -29,20 +29,17 @@ namespace wasm {
 
 namespace {
 
-struct LLVMOpt : public Pass {
+struct LLVMOptFunc : public Pass {
   bool isFunctionParallel() override { return true; }
 
   bool invalidatesDWARF() override { return true; }
 
   std::unique_ptr<Pass> create() override {
-    return std::make_unique<LLVMOpt>();
+    return std::make_unique<LLVMOptFunc>();
   }
 
   void runOnFunction(Module* module, Function* func) override {
-#ifndef BUILD_LLVM_OPT
-    Fatal() << "--llvm pass requires building Binaryen with "
-               "-DBUILD_LLVM_OPT=ON";
-#else
+#ifdef BUILD_LLVM_OPT
     if (func->imported()) {
       return;
     }
@@ -100,6 +97,46 @@ struct LLVMOpt : public Pass {
         func->vars = std::move(savedVars);
       }
     }
+#endif
+  }
+};
+
+struct LLVMOpt : public Pass {
+  bool invalidatesDWARF() override { return true; }
+
+  // LLVMOptFunc already performs non-nullable local fixups in parallel.
+  bool requiresNonNullableLocalFixups() override { return false; }
+
+  void run(Module* module) override {
+#ifndef BUILD_LLVM_OPT
+    Fatal() << "--llvm pass requires building Binaryen with "
+               "-DBUILD_LLVM_OPT=ON";
+#else
+    // Track whether global effects were already populated so we only discard
+    // them afterward if we generated them solely for this pass.
+    bool hadGlobalEffects = !module->indirectCallEffects.empty();
+    if (!hadGlobalEffects) {
+      for (auto& func : module->functions) {
+        if (func->effects) {
+          hadGlobalEffects = true;
+          break;
+        }
+      }
+    }
+
+    PassRunner runner(module, getPassOptions());
+    runner.setIsNested(true);
+    if (hadGlobalEffects) {
+      // Discard any pre-existing effects first so generate-global-effects
+      // recomputes a clean, up-to-date call graph from scratch.
+      runner.add("discard-global-effects");
+    }
+    runner.add("generate-global-effects");
+    runner.add(std::make_unique<LLVMOptFunc>());
+    if (!hadGlobalEffects) {
+      runner.add("discard-global-effects");
+    }
+    runner.run();
 #endif
   }
 };
