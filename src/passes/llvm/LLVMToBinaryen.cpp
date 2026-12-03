@@ -1119,7 +1119,9 @@ struct Lifter {
       }
       // Match sanitizeLocalType: if !hasGC(), non-param locals widen to top
       // nullable, so check against sanitized local type when needed.
-      if (llvm::isa<llvm::Instruction>(v) && !inlinedInsts.contains(llvm::cast<llvm::Instruction>(v))) {
+      if (llvm::isa<llvm::Instruction>(v) &&
+          !inlinedInsts.contains(llvm::cast<llvm::Instruction>(v)) &&
+          !getImmutableGlobalLoad(v)) {
         actual = sanitizeLocalType(actual);
       }
       return Type::isSubType(actual, expected);
@@ -1715,6 +1717,29 @@ struct Lifter {
 
   // ---- Value Reading ----
 
+  // Returns the Wasm Global* if `v` is an LLVM LoadInst reading an immutable
+  // scalar/ref Wasm global (addrspace 9). Such loads are rematerialized
+  // directly as `global.get` at each use rather than spilled into a local,
+  // avoiding local/tee bloat and non-nullable dominance breaks while still
+  // letting LLVM CSE dependent operations (e.g. struct.get(global.get $g)).
+  Global* getImmutableGlobalLoad(const llvm::Value* v) const {
+    auto* ld = llvm::dyn_cast<llvm::LoadInst>(v);
+    if (!ld || ld->getPointerAddressSpace() != kGlobalAddrSpace ||
+        ld->getType()->isStructTy()) {
+      return nullptr;
+    }
+    auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(ld->getPointerOperand());
+    if (!gv) {
+      return nullptr;
+    }
+    auto it = state.globalVarToName.find(gv);
+    if (it == state.globalVarToName.end()) {
+      return nullptr;
+    }
+    Global* g = state.wasmModule->getGlobal(it->second);
+    return (g && !g->mutable_ && !g->type.isTuple()) ? g : nullptr;
+  }
+
   Expression* getVal(const llvm::Value* v) {
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
       unsigned width = ci->getBitWidth();
@@ -1815,6 +1840,9 @@ struct Lifter {
     if (auto* arg = llvm::dyn_cast<llvm::Argument>(v)) {
       Index idx = arg->getArgNo();
       return builder.makeLocalGet(idx, state.wasmFunc->getLocalType(idx));
+    }
+    if (Global* g = getImmutableGlobalLoad(v)) {
+      return builder.makeGlobalGet(g->name, g->type);
     }
     if (auto* inst = llvm::dyn_cast<llvm::Instruction>(v)) {
       if (auto it = inlinedExprs.find(inst); it != inlinedExprs.end()) {
@@ -3966,7 +3994,8 @@ struct Lifter {
            llvm::isa<llvm::ConstantDataVector>(v) ||
            llvm::isa<llvm::ConstantVector>(v) ||
            llvm::isa<llvm::ConstantAggregateZero>(v) ||
-           llvm::isa<llvm::ConstantExpr>(v);
+           llvm::isa<llvm::ConstantExpr>(v) ||
+           getImmutableGlobalLoad(v) != nullptr;
   }
 
   Expression* emitEdgePhis(const llvm::BasicBlock* pred,
@@ -4203,7 +4232,8 @@ struct Lifter {
 
     for (const auto* bb : rpoBlocks) {
       for (const auto& inst : *bb) {
-        if (inst.getType()->isVoidTy() || inlinedInsts.contains(&inst)) {
+        if (inst.getType()->isVoidTy() || inlinedInsts.contains(&inst) ||
+            getImmutableGlobalLoad(&inst)) {
           continue;
         }
         if (auto* st = llvm::dyn_cast<llvm::StructType>(inst.getType())) {
@@ -4239,7 +4269,8 @@ struct Lifter {
       inlinedExprs.clear();
 
       for (const auto& inst : *bb) {
-        if (llvm::isa<llvm::PHINode>(&inst) || inst.isTerminator()) {
+        if (llvm::isa<llvm::PHINode>(&inst) || inst.isTerminator() ||
+            getImmutableGlobalLoad(&inst)) {
           continue;
         }
 

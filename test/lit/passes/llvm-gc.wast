@@ -6,9 +6,11 @@
  (type $pair (sub (struct (field $a (mut i32)) (field $b (mut i32)))))
  (type $imm_pair (struct (field $x i32) (field $y i32)))
  (type $arr_i32 (array (mut i32)))
+ (type $arr_imm (array (ref $imm_pair)))
  (memory $mem 1 10)
  (table $tbl 4 funcref)
  (global $escaped (mut (ref null $pair)) (ref.null none))
+ (global $g_imm_pair (ref $imm_pair) (struct.new $imm_pair (i32.const 10) (i32.const 20)))
  (tag $exn (param i32))
 
  ;; 1. Mutable struct.get CSE across linear memory store AND across struct.set
@@ -164,5 +166,31 @@
    (br_if $lp (local.get $n))
   )
   (local.get $sum)
+ )
+
+ ;; 13. Immutable GC global used multiple times is rematerialized directly as
+ ;; global.get (no local spill/tee), while dependent struct.get still CSEs.
+ ;; CHECK:      (func $gc-imm-global-remat (
+ ;; CHECK-NOT:   local.tee
+ ;; CHECK-NOT:   local.set
+ ;; CHECK:       (i32.shl
+ ;; CHECK-NEXT:   (struct.get $imm_pair $x
+ ;; CHECK-NEXT:    (global.get $g_imm_pair)
+ ;; CHECK:       (array.new_fixed $arr_imm 3
+ ;; CHECK-NEXT:   (global.get $g_imm_pair)
+ ;; CHECK-NEXT:   (struct.new $imm_pair
+ ;; CHECK:        (global.get $g_imm_pair)
+ (func $gc-imm-global-remat (export "gc_imm_global_remat") (param $p i32) (result (ref $arr_imm))
+  (i32.store (local.get $p)
+   (i32.add
+    (struct.get $imm_pair $x (global.get $g_imm_pair))
+    (struct.get $imm_pair $x (global.get $g_imm_pair))
+   )
+  )
+  (array.new_fixed $arr_imm 3
+   (global.get $g_imm_pair)
+   (struct.new $imm_pair (i32.const 1) (i32.const 2))
+   (global.get $g_imm_pair)
+  )
  )
 )
