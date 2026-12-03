@@ -239,13 +239,49 @@ enum class OpaqueOpKind {
   StringTest,
   StringWTF16Get,
   StringSliceWTF,
+  SIMDUnary,
+  SIMDBinary,
+  SIMDTernary,
+  SIMDShift,
+  SIMDExtract,
+  SIMDReplace,
+  SIMDLoad,
+  SIMDLoadStoreLane,
+  SharedMemLoad,
+  SharedMemStore,
+  AtomicRMW,
+  AtomicCmpxchg,
+  AtomicWait,
+  AtomicNotify,
+  AtomicFence,
+  Pause,
+  StructRMW,
+  StructCmpxchg,
+  StructWait,
+  WaitqueueNew,
+  WaitqueueNotify,
+  Publish,
+  ArrayRMW,
+  ArrayCmpxchg,
+  WideIntAddSub,
+  WideIntMul,
 };
 
 struct OpaqueOpInfo {
   OpaqueOpKind kind = OpaqueOpKind::Trap;
   Type resultType = Type::none;
-  Type targetType = Type::none; // castType for RefTest/RefCast/RefTestDescEq
+  Type targetType = Type::none; // castType, expectedType, or store valueType
   UnaryOp unaryOp = InvalidUnary;
+  BinaryOp binaryOp = InvalidBinary;
+  SIMDExtractOp simdExtractOp = ExtractLaneSVecI8x16;
+  SIMDReplaceOp simdReplaceOp = ReplaceLaneVecI8x16;
+  SIMDTernaryOp simdTernaryOp = Bitselect;
+  SIMDShiftOp simdShiftOp = ShlVecI8x16;
+  SIMDLoadOp simdLoadOp = Load8SplatVec128;
+  SIMDLoadStoreLaneOp simdLoadStoreLaneOp = Load8LaneVec128;
+  AtomicRMWOp atomicRMWOp = RMWAdd;
+  WideIntAddSubOp wideIntAddSubOp = AddInt128;
+  WideIntMulOp wideIntMulOp = MulWideSInt64;
   RefAsOp refAsOp = RefAsNonNull;
   StringNewOp stringNewOp = StringNewFromCodePoint;
   StringMeasureOp stringMeasureOp = StringMeasureUTF8;
@@ -255,9 +291,10 @@ struct OpaqueOpInfo {
   Name secondaryName; // source memory/table or segment
   HeapType heapType;          // sig, struct, array, described type
   HeapType secondaryHeapType; // src array for ArrayCopy
-  Index fieldIdx = 0;         // StructGet/StructSet field index or ArrayNewFixed count
+  Index fieldIdx = 0;         // StructGet/Set/RMW/Cmpxchg/Wait field or count
   unsigned memIdx = 0;
   uint8_t bytes = 0;
+  uint8_t laneIdx = 0;
   Address offset = 0;
   Address align = 0;
   MemoryOrder order = MemoryOrder::Unordered;
@@ -412,6 +449,9 @@ struct LLVMState {
     if (type == Type::f64) {
       return llvm::Type::getDoubleTy(ctx);
     }
+    if (type == Type::v128) {
+      return llvm::FixedVectorType::get(llvm::Type::getInt8Ty(ctx), 16);
+    }
     if (type.isRef()) {
       return llvm::PointerType::get(
         ctx, refAddrSpaceForHeapType(type.getHeapType()));
@@ -449,6 +489,11 @@ struct LLVMState {
       uint64_t bits = std::bit_cast<uint64_t>(lit.getf64());
       return llvm::ConstantFP::get(
         ctx, llvm::APFloat(llvm::APFloat::IEEEdouble(), llvm::APInt(64, bits)));
+    }
+    if (lit.type == Type::v128) {
+      auto bytes = lit.getv128();
+      return llvm::ConstantDataVector::get(
+        ctx, llvm::ArrayRef<uint8_t>(bytes.data(), bytes.size()));
     }
     return nullptr;
   }
@@ -764,7 +809,9 @@ struct LLVMState {
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.memory_copy", &llvmMod);
     fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::NoSync);
+    if (!dm->shared && !sm->shared) {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+    }
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::MemoryCopy;
@@ -789,7 +836,9 @@ struct LLVMState {
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.memory_fill", &llvmMod);
     fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::NoSync);
+    if (!m->shared) {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+    }
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::MemoryFill;
@@ -813,7 +862,9 @@ struct LLVMState {
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.memory_init", &llvmMod);
     fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::NoSync);
+    if (!m->shared) {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+    }
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::MemoryInit;
@@ -2319,6 +2370,744 @@ struct LLVMState {
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::StringSliceWTF;
     info.resultType = strNonNull;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  // ---- SIMD Opaque Ops ----
+
+  llvm::Function* getOrCreateSIMDUnaryFunc(UnaryOp op, Type srcTy, Type resTy) {
+    std::string key = "simd_unary:" + std::to_string(static_cast<int>(op));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy =
+      llvm::FunctionType::get(toLLVMType(resTy), {toLLVMType(srcTy)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.simd_unary", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::SIMDUnary;
+    info.unaryOp = op;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function*
+  getOrCreateSIMDBinaryFunc(BinaryOp op, Type lhsTy, Type rhsTy, Type resTy) {
+    std::string key = "simd_binary:" + std::to_string(static_cast<int>(op));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(resTy), {toLLVMType(lhsTy), toLLVMType(rhsTy)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.simd_binary", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::SIMDBinary;
+    info.binaryOp = op;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateSIMDTernaryFunc(SIMDTernaryOp op) {
+    std::string key = "simd_ternary:" + std::to_string(static_cast<int>(op));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    llvm::Type* v128Ty = toLLVMType(Type::v128);
+    auto* fnTy =
+      llvm::FunctionType::get(v128Ty, {v128Ty, v128Ty, v128Ty}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.simd_ternary", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::SIMDTernary;
+    info.simdTernaryOp = op;
+    info.resultType = Type::v128;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateSIMDShiftFunc(SIMDShiftOp op) {
+    std::string key = "simd_shift:" + std::to_string(static_cast<int>(op));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    llvm::Type* v128Ty = toLLVMType(Type::v128);
+    auto* fnTy = llvm::FunctionType::get(
+      v128Ty, {v128Ty, llvm::Type::getInt32Ty(ctx)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.simd_shift", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::SIMDShift;
+    info.simdShiftOp = op;
+    info.resultType = Type::v128;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function*
+  getOrCreateSIMDExtractFunc(SIMDExtractOp op, uint8_t laneIdx, Type resTy) {
+    std::string key = "simd_extract:" + std::to_string(static_cast<int>(op)) +
+                      ":" + std::to_string(laneIdx);
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(resTy), {toLLVMType(Type::v128)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.simd_extract", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::SIMDExtract;
+    info.simdExtractOp = op;
+    info.laneIdx = laneIdx;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function*
+  getOrCreateSIMDReplaceFunc(SIMDReplaceOp op, uint8_t laneIdx, Type valTy) {
+    std::string key = "simd_replace:" + std::to_string(static_cast<int>(op)) +
+                      ":" + std::to_string(laneIdx);
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    llvm::Type* v128Ty = toLLVMType(Type::v128);
+    auto* fnTy =
+      llvm::FunctionType::get(v128Ty, {v128Ty, toLLVMType(valTy)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.simd_replace", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::SIMDReplace;
+    info.simdReplaceOp = op;
+    info.laneIdx = laneIdx;
+    info.resultType = Type::v128;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateSIMDLoadFunc(SIMDLoadOp op,
+                                          Address offset,
+                                          Address align,
+                                          Name memName) {
+    std::string key = "simd_load:" + std::to_string(static_cast<int>(op)) +
+                      ":" + std::to_string(offset.addr) + ":" +
+                      std::to_string(align.addr) + ":" + memName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Memory* m = wasmModule->getMemory(memName);
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(Type::v128), {toLLVMType(m->addressType)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.simd_load", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    if (m->shared) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->setMemoryEffects(
+        llvm::MemoryEffects(llvm::MemoryEffects::Location::Other,
+                            llvm::ModRefInfo::Ref));
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::SIMDLoad;
+    info.simdLoadOp = op;
+    info.offset = offset;
+    info.align = align;
+    info.name = memName;
+    info.resultType = Type::v128;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateSIMDLoadStoreLaneFunc(SIMDLoadStoreLaneOp op,
+                                                   Address offset,
+                                                   Address align,
+                                                   uint8_t laneIdx,
+                                                   Name memName,
+                                                   bool isStore) {
+    std::string key = "simd_lane:" + std::to_string(static_cast<int>(op)) +
+                      ":" + std::to_string(offset.addr) + ":" +
+                      std::to_string(align.addr) + ":" +
+                      std::to_string(laneIdx) + ":" + memName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Memory* m = wasmModule->getMemory(memName);
+    llvm::Type* v128Ty = toLLVMType(Type::v128);
+    llvm::Type* retTy = isStore ? llvm::Type::getVoidTy(ctx) : v128Ty;
+    auto* fnTy = llvm::FunctionType::get(
+      retTy, {toLLVMType(m->addressType), v128Ty}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.simd_lane", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    if (m->shared) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->setMemoryEffects(llvm::MemoryEffects(
+        llvm::MemoryEffects::Location::Other,
+        isStore ? llvm::ModRefInfo::Mod : llvm::ModRefInfo::Ref));
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::SIMDLoadStoreLane;
+    info.simdLoadStoreLaneOp = op;
+    info.offset = offset;
+    info.align = align;
+    info.laneIdx = laneIdx;
+    info.name = memName;
+    info.resultType = isStore ? Type::none : Type::v128;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  // ---- Atomic & Shared Linear Memory Opaque Ops ----
+
+  llvm::Function* getOrCreateSharedMemLoadFunc(uint8_t bytes,
+                                               bool signed_,
+                                               Address offset,
+                                               Address align,
+                                               MemoryOrder order,
+                                               Type resTy,
+                                               Name memName) {
+    std::string key = "shared_load:" + std::to_string(bytes) + ":" +
+                      std::to_string(signed_ ? 1 : 0) + ":" +
+                      std::to_string(offset.addr) + ":" +
+                      std::to_string(align.addr) + ":" +
+                      std::to_string(static_cast<int>(order)) + ":" +
+                      std::to_string(resTy.getID()) + ":" + memName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Memory* m = wasmModule->getMemory(memName);
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(resTy), {toLLVMType(m->addressType)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_load", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    // Omit NoSync & use unknown memory effects for shared/atomic ordering.
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::SharedMemLoad;
+    info.bytes = bytes;
+    info.signed_ = signed_;
+    info.offset = offset;
+    info.align = align;
+    info.order = order;
+    info.name = memName;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateSharedMemStoreFunc(uint8_t bytes,
+                                                Address offset,
+                                                Address align,
+                                                MemoryOrder order,
+                                                Type valTy,
+                                                Name memName) {
+    std::string key = "shared_store:" + std::to_string(bytes) + ":" +
+                      std::to_string(offset.addr) + ":" +
+                      std::to_string(align.addr) + ":" +
+                      std::to_string(static_cast<int>(order)) + ":" +
+                      std::to_string(valTy.getID()) + ":" + memName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Memory* m = wasmModule->getMemory(memName);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx),
+      {toLLVMType(m->addressType), toLLVMType(valTy)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_store", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::SharedMemStore;
+    info.bytes = bytes;
+    info.offset = offset;
+    info.align = align;
+    info.order = order;
+    info.targetType = valTy;
+    info.name = memName;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateAtomicRMWFunc(AtomicRMWOp op,
+                                           uint8_t bytes,
+                                           Address offset,
+                                           MemoryOrder order,
+                                           Type resTy,
+                                           Name memName) {
+    std::string key = "atomic_rmw:" + std::to_string(static_cast<int>(op)) +
+                      ":" + std::to_string(bytes) + ":" +
+                      std::to_string(offset.addr) + ":" +
+                      std::to_string(static_cast<int>(order)) + ":" +
+                      std::to_string(resTy.getID()) + ":" + memName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Memory* m = wasmModule->getMemory(memName);
+    llvm::Type* valTy = toLLVMType(resTy);
+    auto* fnTy = llvm::FunctionType::get(
+      valTy, {toLLVMType(m->addressType), valTy}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_rmw", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::AtomicRMW;
+    info.atomicRMWOp = op;
+    info.bytes = bytes;
+    info.offset = offset;
+    info.order = order;
+    info.name = memName;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateAtomicCmpxchgFunc(uint8_t bytes,
+                                               Address offset,
+                                               MemoryOrder order,
+                                               Type resTy,
+                                               Name memName) {
+    std::string key = "atomic_cmpxchg:" + std::to_string(bytes) + ":" +
+                      std::to_string(offset.addr) + ":" +
+                      std::to_string(static_cast<int>(order)) + ":" +
+                      std::to_string(resTy.getID()) + ":" + memName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Memory* m = wasmModule->getMemory(memName);
+    llvm::Type* valTy = toLLVMType(resTy);
+    auto* fnTy = llvm::FunctionType::get(
+      valTy, {toLLVMType(m->addressType), valTy, valTy}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_cmpxchg", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::AtomicCmpxchg;
+    info.bytes = bytes;
+    info.offset = offset;
+    info.order = order;
+    info.name = memName;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateAtomicWaitFunc(Address offset,
+                                            Type expectedTy,
+                                            Name memName) {
+    std::string key = "atomic_wait:" + std::to_string(offset.addr) + ":" +
+                      std::to_string(expectedTy.getID()) + ":" +
+                      memName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Memory* m = wasmModule->getMemory(memName);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getInt32Ty(ctx),
+      {toLLVMType(m->addressType),
+       toLLVMType(expectedTy),
+       llvm::Type::getInt64Ty(ctx)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_wait", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::AtomicWait;
+    info.offset = offset;
+    info.targetType = expectedTy;
+    info.name = memName;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateAtomicNotifyFunc(Address offset, Name memName) {
+    std::string key =
+      "atomic_notify:" + std::to_string(offset.addr) + ":" + memName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Memory* m = wasmModule->getMemory(memName);
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* fnTy =
+      llvm::FunctionType::get(i32Ty, {toLLVMType(m->addressType), i32Ty}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_notify", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::AtomicNotify;
+    info.offset = offset;
+    info.name = memName;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateAtomicFenceFunc(MemoryOrder order) {
+    std::string key = "atomic_fence:" + std::to_string(static_cast<int>(order));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_fence", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::AtomicFence;
+    info.order = order;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreatePauseFunc() {
+    std::string key = "pause";
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.pause", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::Pause;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  // ---- Shared-Everything GC Atomic & Waitqueue Opaque Ops ----
+
+  llvm::Function* getOrCreateStructRMWFunc(AtomicRMWOp op,
+                                           HeapType ht,
+                                           Index fieldIdx,
+                                           MemoryOrder order) {
+    std::string key = "struct_rmw:" + std::to_string(static_cast<int>(op)) +
+                      ":" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(fieldIdx) + ":" +
+                      std::to_string(static_cast<int>(order));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type fieldTy = ht.getStruct().fields[fieldIdx].type;
+    llvm::Type* lvTy = toLLVMType(fieldTy);
+    auto* fnTy = llvm::FunctionType::get(
+      lvTy, {toLLVMType(Type(ht, Nullable)), lvTy}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.struct_rmw", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    if (fieldTy.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StructRMW;
+    info.atomicRMWOp = op;
+    info.heapType = ht;
+    info.fieldIdx = fieldIdx;
+    info.order = order;
+    info.resultType = fieldTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function*
+  getOrCreateStructCmpxchgFunc(HeapType ht, Index fieldIdx, MemoryOrder order) {
+    std::string key = "struct_cmpxchg:" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(fieldIdx) + ":" +
+                      std::to_string(static_cast<int>(order));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type fieldTy = ht.getStruct().fields[fieldIdx].type;
+    llvm::Type* lvTy = toLLVMType(fieldTy);
+    auto* fnTy = llvm::FunctionType::get(
+      lvTy, {toLLVMType(Type(ht, Nullable)), lvTy, lvTy}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.struct_cmpxchg", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    if (fieldTy.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StructCmpxchg;
+    info.heapType = ht;
+    info.fieldIdx = fieldIdx;
+    info.order = order;
+    info.resultType = fieldTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateStructWaitFunc(HeapType ht, Index fieldIdx) {
+    std::string key = "struct_wait:" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(fieldIdx);
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type wqTy(HeapTypes::sharedWaitqueue, Nullable);
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* fnTy = llvm::FunctionType::get(
+      i32Ty,
+      {toLLVMType(Type(ht, Nullable)),
+       toLLVMType(wqTy),
+       i32Ty,
+       llvm::Type::getInt64Ty(ctx)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.struct_wait", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StructWait;
+    info.heapType = ht;
+    info.fieldIdx = fieldIdx;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateWaitqueueNewFunc() {
+    std::string key = "waitqueue_new";
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type resTy(HeapTypes::sharedWaitqueue, NonNullable);
+    auto* fnTy = llvm::FunctionType::get(toLLVMType(resTy), false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.waitqueue_new", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addRetAttr(llvm::Attribute::NoAlias);
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    fn->setMemoryEffects(
+      llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::WaitqueueNew;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateWaitqueueNotifyFunc() {
+    std::string key = "waitqueue_notify";
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type wqTy(HeapTypes::sharedWaitqueue, Nullable);
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* fnTy =
+      llvm::FunctionType::get(i32Ty, {toLLVMType(wqTy), i32Ty}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.waitqueue_notify", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::WaitqueueNotify;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreatePublishFunc(Type refTy) {
+    std::string key = "publish:" + std::to_string(refTy.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    llvm::Type* ptrTy = toLLVMType(refTy);
+    auto* fnTy = llvm::FunctionType::get(ptrTy, {ptrTy}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.publish", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    if (refTy.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::Publish;
+    info.resultType = refTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function*
+  getOrCreateArrayRMWFunc(AtomicRMWOp op, HeapType ht, MemoryOrder order) {
+    std::string key = "array_rmw:" + std::to_string(static_cast<int>(op)) +
+                      ":" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(static_cast<int>(order));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type elemTy = ht.getArray().element.type;
+    llvm::Type* lvTy = toLLVMType(elemTy);
+    auto* fnTy = llvm::FunctionType::get(
+      lvTy,
+      {toLLVMType(Type(ht, Nullable)), llvm::Type::getInt32Ty(ctx), lvTy},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.array_rmw", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    if (elemTy.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ArrayRMW;
+    info.atomicRMWOp = op;
+    info.heapType = ht;
+    info.order = order;
+    info.resultType = elemTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateArrayCmpxchgFunc(HeapType ht, MemoryOrder order) {
+    std::string key = "array_cmpxchg:" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(static_cast<int>(order));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type elemTy = ht.getArray().element.type;
+    llvm::Type* lvTy = toLLVMType(elemTy);
+    auto* fnTy = llvm::FunctionType::get(
+      lvTy,
+      {toLLVMType(Type(ht, Nullable)), llvm::Type::getInt32Ty(ctx), lvTy, lvTy},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.array_cmpxchg", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    if (elemTy.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ArrayCmpxchg;
+    info.heapType = ht;
+    info.order = order;
+    info.resultType = elemTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  // ---- Wide Arithmetic Opaque Ops ----
+
+  llvm::Function* getOrCreateWideIntAddSubFunc(WideIntAddSubOp op) {
+    std::string key = "wide_addsub:" + std::to_string(static_cast<int>(op));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type resTy({Type::i64, Type::i64});
+    auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(resTy), {i64Ty, i64Ty, i64Ty, i64Ty}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.wide_addsub", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::WideIntAddSub;
+    info.wideIntAddSubOp = op;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateWideIntMulFunc(WideIntMulOp op) {
+    std::string key = "wide_mul:" + std::to_string(static_cast<int>(op));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type resTy({Type::i64, Type::i64});
+    auto* i64Ty = llvm::Type::getInt64Ty(ctx);
+    auto* fnTy =
+      llvm::FunctionType::get(toLLVMType(resTy), {i64Ty, i64Ty}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.wide_mul", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::WideIntMul;
+    info.wideIntMulOp = op;
+    info.resultType = resTy;
     namedOpaqueFuncs[key] = fn;
     opaqueOps[fn] = info;
     return fn;

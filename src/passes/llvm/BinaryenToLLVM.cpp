@@ -45,7 +45,8 @@ namespace {
 
 bool isSupportedType(Type t) {
   if (t == Type::none || t == Type::unreachable || t == Type::i32 ||
-      t == Type::i64 || t == Type::f32 || t == Type::f64 || t.isRef()) {
+      t == Type::i64 || t == Type::f32 || t == Type::f64 || t == Type::v128 ||
+      t.isRef()) {
     return true;
   }
   if (t.isTuple()) {
@@ -59,158 +60,6 @@ bool isSupportedType(Type t) {
   return false;
 }
 
-bool isPhase2UnaryOp(UnaryOp op) {
-  switch (op) {
-    case ClzInt32:
-    case ClzInt64:
-    case CtzInt32:
-    case CtzInt64:
-    case PopcntInt32:
-    case PopcntInt64:
-    case NegFloat32:
-    case NegFloat64:
-    case AbsFloat32:
-    case AbsFloat64:
-    case CeilFloat32:
-    case CeilFloat64:
-    case FloorFloat32:
-    case FloorFloat64:
-    case TruncFloat32:
-    case TruncFloat64:
-    case NearestFloat32:
-    case NearestFloat64:
-    case SqrtFloat32:
-    case SqrtFloat64:
-    case EqZInt32:
-    case EqZInt64:
-    case ExtendSInt32:
-    case ExtendUInt32:
-    case WrapInt64:
-    case TruncSFloat32ToInt32:
-    case TruncSFloat32ToInt64:
-    case TruncUFloat32ToInt32:
-    case TruncUFloat32ToInt64:
-    case TruncSFloat64ToInt32:
-    case TruncSFloat64ToInt64:
-    case TruncUFloat64ToInt32:
-    case TruncUFloat64ToInt64:
-    case ReinterpretFloat32:
-    case ReinterpretFloat64:
-    case ConvertSInt32ToFloat32:
-    case ConvertSInt32ToFloat64:
-    case ConvertUInt32ToFloat32:
-    case ConvertUInt32ToFloat64:
-    case ConvertSInt64ToFloat32:
-    case ConvertSInt64ToFloat64:
-    case ConvertUInt64ToFloat32:
-    case ConvertUInt64ToFloat64:
-    case PromoteFloat32:
-    case DemoteFloat64:
-    case ReinterpretInt32:
-    case ReinterpretInt64:
-    case ExtendS8Int32:
-    case ExtendS16Int32:
-    case ExtendS8Int64:
-    case ExtendS16Int64:
-    case ExtendS32Int64:
-    case TruncSatSFloat32ToInt32:
-    case TruncSatUFloat32ToInt32:
-    case TruncSatSFloat64ToInt32:
-    case TruncSatUFloat64ToInt32:
-    case TruncSatSFloat32ToInt64:
-    case TruncSatUFloat32ToInt64:
-    case TruncSatSFloat64ToInt64:
-    case TruncSatUFloat64ToInt64:
-      return true;
-    default:
-      return false;
-  }
-}
-
-bool isPhase2BinaryOp(BinaryOp op) {
-  switch (op) {
-    case AddInt32:
-    case SubInt32:
-    case MulInt32:
-    case DivSInt32:
-    case DivUInt32:
-    case RemSInt32:
-    case RemUInt32:
-    case AndInt32:
-    case OrInt32:
-    case XorInt32:
-    case ShlInt32:
-    case ShrSInt32:
-    case ShrUInt32:
-    case RotLInt32:
-    case RotRInt32:
-    case EqInt32:
-    case NeInt32:
-    case LtSInt32:
-    case LtUInt32:
-    case LeSInt32:
-    case LeUInt32:
-    case GtSInt32:
-    case GtUInt32:
-    case GeSInt32:
-    case GeUInt32:
-    case AddInt64:
-    case SubInt64:
-    case MulInt64:
-    case DivSInt64:
-    case DivUInt64:
-    case RemSInt64:
-    case RemUInt64:
-    case AndInt64:
-    case OrInt64:
-    case XorInt64:
-    case ShlInt64:
-    case ShrSInt64:
-    case ShrUInt64:
-    case RotLInt64:
-    case RotRInt64:
-    case EqInt64:
-    case NeInt64:
-    case LtSInt64:
-    case LtUInt64:
-    case LeSInt64:
-    case LeUInt64:
-    case GtSInt64:
-    case GtUInt64:
-    case GeSInt64:
-    case GeUInt64:
-    case AddFloat32:
-    case SubFloat32:
-    case MulFloat32:
-    case DivFloat32:
-    case CopySignFloat32:
-    case MinFloat32:
-    case MaxFloat32:
-    case EqFloat32:
-    case NeFloat32:
-    case LtFloat32:
-    case LeFloat32:
-    case GtFloat32:
-    case GeFloat32:
-    case AddFloat64:
-    case SubFloat64:
-    case MulFloat64:
-    case DivFloat64:
-    case CopySignFloat64:
-    case MinFloat64:
-    case MaxFloat64:
-    case EqFloat64:
-    case NeFloat64:
-    case LtFloat64:
-    case LeFloat64:
-    case GtFloat64:
-    case GeFloat64:
-      return true;
-    default:
-      return false;
-  }
-}
-
 struct SupportScanner
   : public PostWalker<SupportScanner, UnifiedExpressionVisitor<SupportScanner>> {
   const LLVMState& state;
@@ -218,15 +67,9 @@ struct SupportScanner
 
   explicit SupportScanner(const LLVMState& state) : state(state) {}
 
-  bool checkMemorySupported(Name memName, bool requireUnshared = false) {
+  bool checkMemorySupported(Name memName) {
     auto it = state.memoryIndices.find(memName);
-    if (it == state.memoryIndices.end() || it->second >= kMaxLinearMemories) {
-      return false;
-    }
-    if (requireUnshared && state.memories[it->second]->shared) {
-      return false;
-    }
-    return true;
+    return it != state.memoryIndices.end() && it->second < kMaxLinearMemories;
   }
 
   bool checkSigSupported(Signature sig) {
@@ -259,6 +102,8 @@ struct SupportScanner
       case Expression::LocalGetId:
       case Expression::LocalSetId:
       case Expression::ConstId:
+      case Expression::UnaryId:
+      case Expression::BinaryId:
       case Expression::SelectId:
       case Expression::DropId:
       case Expression::ReturnId:
@@ -278,6 +123,10 @@ struct SupportScanner
       case Expression::RefGetDescId:
       case Expression::BrOnId:
       case Expression::ArrayLenId:
+      case Expression::ArrayCopyId:
+      case Expression::ArrayFillId:
+      case Expression::ArrayInitDataId:
+      case Expression::ArrayInitElemId:
       case Expression::TableGetId:
       case Expression::TableSetId:
       case Expression::TableSizeId:
@@ -296,16 +145,23 @@ struct SupportScanner
       case Expression::StringTestId:
       case Expression::StringWTF16GetId:
       case Expression::StringSliceWTFId:
-        return;
-      case Expression::UnaryId:
-        if (!isPhase2UnaryOp(curr->cast<Unary>()->op)) {
-          supported = false;
-        }
-        return;
-      case Expression::BinaryId:
-        if (!isPhase2BinaryOp(curr->cast<Binary>()->op)) {
-          supported = false;
-        }
+      case Expression::SIMDExtractId:
+      case Expression::SIMDReplaceId:
+      case Expression::SIMDShuffleId:
+      case Expression::SIMDTernaryId:
+      case Expression::SIMDShiftId:
+      case Expression::AtomicFenceId:
+      case Expression::PauseId:
+      case Expression::StructRMWId:
+      case Expression::StructCmpxchgId:
+      case Expression::StructWaitId:
+      case Expression::WaitqueueNewId:
+      case Expression::WaitqueueNotifyId:
+      case Expression::PublishId:
+      case Expression::ArrayRMWId:
+      case Expression::ArrayCmpxchgId:
+      case Expression::WideIntAddSubId:
+      case Expression::WideIntMulId:
         return;
       case Expression::GlobalGetId: {
         auto* g = state.wasmModule->getGlobal(curr->cast<GlobalGet>()->name);
@@ -323,25 +179,53 @@ struct SupportScanner
       }
       case Expression::LoadId: {
         auto* ld = curr->cast<Load>();
-        if (ld->isAtomic() ||
-            !checkMemorySupported(ld->memory, /*requireUnshared=*/true) ||
+        if (!checkMemorySupported(ld->memory) ||
             (ld->bytes != 1 && ld->bytes != 2 && ld->bytes != 4 &&
-             ld->bytes != 8)) {
+             ld->bytes != 8 && ld->bytes != 16)) {
           supported = false;
         }
         return;
       }
       case Expression::StoreId: {
         auto* st = curr->cast<Store>();
-        if (st->isAtomic() ||
-            !checkMemorySupported(st->memory, /*requireUnshared=*/true) ||
+        if (!checkMemorySupported(st->memory) ||
             !isSupportedType(st->valueType) ||
             (st->bytes != 1 && st->bytes != 2 && st->bytes != 4 &&
-             st->bytes != 8)) {
+             st->bytes != 8 && st->bytes != 16)) {
           supported = false;
         }
         return;
       }
+      case Expression::SIMDLoadId:
+        if (!checkMemorySupported(curr->cast<SIMDLoad>()->memory)) {
+          supported = false;
+        }
+        return;
+      case Expression::SIMDLoadStoreLaneId:
+        if (!checkMemorySupported(curr->cast<SIMDLoadStoreLane>()->memory)) {
+          supported = false;
+        }
+        return;
+      case Expression::AtomicRMWId:
+        if (!checkMemorySupported(curr->cast<AtomicRMW>()->memory)) {
+          supported = false;
+        }
+        return;
+      case Expression::AtomicCmpxchgId:
+        if (!checkMemorySupported(curr->cast<AtomicCmpxchg>()->memory)) {
+          supported = false;
+        }
+        return;
+      case Expression::AtomicWaitId:
+        if (!checkMemorySupported(curr->cast<AtomicWait>()->memory)) {
+          supported = false;
+        }
+        return;
+      case Expression::AtomicNotifyId:
+        if (!checkMemorySupported(curr->cast<AtomicNotify>()->memory)) {
+          supported = false;
+        }
+        return;
       case Expression::MemorySizeId:
         if (!checkMemorySupported(curr->cast<MemorySize>()->memory)) {
           supported = false;
@@ -354,21 +238,19 @@ struct SupportScanner
         return;
       case Expression::MemoryCopyId: {
         auto* mc = curr->cast<MemoryCopy>();
-        if (!checkMemorySupported(mc->destMemory, /*requireUnshared=*/true) ||
-            !checkMemorySupported(mc->sourceMemory, /*requireUnshared=*/true)) {
+        if (!checkMemorySupported(mc->destMemory) ||
+            !checkMemorySupported(mc->sourceMemory)) {
           supported = false;
         }
         return;
       }
       case Expression::MemoryFillId:
-        if (!checkMemorySupported(curr->cast<MemoryFill>()->memory,
-                                  /*requireUnshared=*/true)) {
+        if (!checkMemorySupported(curr->cast<MemoryFill>()->memory)) {
           supported = false;
         }
         return;
       case Expression::MemoryInitId:
-        if (!checkMemorySupported(curr->cast<MemoryInit>()->memory,
-                                  /*requireUnshared=*/true)) {
+        if (!checkMemorySupported(curr->cast<MemoryInit>()->memory)) {
           supported = false;
         }
         return;
@@ -411,88 +293,34 @@ struct SupportScanner
         }
         return;
       }
-      case Expression::StructNewId: {
-        auto* sn = curr->cast<StructNew>();
-        if (sn->type.isRef() && sn->type.getHeapType().isStruct()) {
-          for (const auto& f : sn->type.getHeapType().getStruct().fields) {
-            if (!isSupportedType(f.type)) {
-              supported = false;
-              return;
-            }
-          }
-        }
-        return;
-      }
-      case Expression::StructGetId: {
-        auto* sg = curr->cast<StructGet>();
-        if (sg->ref->type.isRef() && !sg->ref->type.isBottomRef()) {
-          const auto& f = sg->ref->type.getHeapType().getStruct().fields[sg->index];
-          if (!isSupportedType(f.type)) {
-            supported = false;
-          }
-        }
-        return;
-      }
-      case Expression::StructSetId: {
-        auto* ss = curr->cast<StructSet>();
-        if (ss->ref->type.isRef() && !ss->ref->type.isBottomRef()) {
-          const auto& f = ss->ref->type.getHeapType().getStruct().fields[ss->index];
-          if (!isSupportedType(f.type)) {
-            supported = false;
-          }
-        }
-        return;
-      }
+      case Expression::StructNewId:
+      case Expression::StructGetId:
+      case Expression::StructSetId:
       case Expression::ArrayNewId:
       case Expression::ArrayNewDataId:
       case Expression::ArrayNewElemId:
-      case Expression::ArrayNewFixedId: {
-        if (curr->type.isRef() && curr->type.getHeapType().isArray()) {
-          if (!isSupportedType(curr->type.getHeapType().getArray().element.type)) {
-            supported = false;
-          }
-        }
+      case Expression::ArrayNewFixedId:
+      case Expression::ArrayGetId:
+      case Expression::ArraySetId:
         return;
-      }
-      case Expression::ArrayGetId: {
-        auto* ag = curr->cast<ArrayGet>();
-        if (ag->ref->type.isRef() && !ag->ref->type.isBottomRef()) {
-          if (!isSupportedType(ag->ref->type.getHeapType().getArray().element.type)) {
-            supported = false;
-          }
-        }
-        return;
-      }
-      case Expression::ArraySetId: {
-        auto* as = curr->cast<ArraySet>();
-        if (as->ref->type.isRef() && !as->ref->type.isBottomRef()) {
-          if (!isSupportedType(as->ref->type.getHeapType().getArray().element.type)) {
-            supported = false;
-          }
-        }
-        return;
-      }
       case Expression::ArrayLoadId: {
         auto* al = curr->cast<ArrayLoad>();
-        if (al->bytes != 1 && al->bytes != 2 && al->bytes != 4 && al->bytes != 8) {
+        if (al->bytes != 1 && al->bytes != 2 && al->bytes != 4 &&
+            al->bytes != 8 && al->bytes != 16) {
           supported = false;
         }
         return;
       }
       case Expression::ArrayStoreId: {
         auto* as = curr->cast<ArrayStore>();
-        if (as->bytes != 1 && as->bytes != 2 && as->bytes != 4 && as->bytes != 8) {
+        if (as->bytes != 1 && as->bytes != 2 && as->bytes != 4 &&
+            as->bytes != 8 && as->bytes != 16) {
           supported = false;
         }
         return;
       }
-      case Expression::ArrayCopyId:
-      case Expression::ArrayFillId:
-      case Expression::ArrayInitDataId:
-      case Expression::ArrayInitElemId:
-        return;
       default:
-        // Skips Try, TryTable, Rethrow, Pop, continuations, SIMD, atomics, etc.
+        // Skips Try, TryTable, Rethrow, Pop, and stack-switching continuations.
         supported = false;
         return;
     }
@@ -781,6 +609,52 @@ struct Lowerer {
         return emitStringWTF16Get(curr->cast<StringWTF16Get>());
       case Expression::StringSliceWTFId:
         return emitStringSliceWTF(curr->cast<StringSliceWTF>());
+      case Expression::SIMDExtractId:
+        return emitSIMDExtract(curr->cast<SIMDExtract>());
+      case Expression::SIMDReplaceId:
+        return emitSIMDReplace(curr->cast<SIMDReplace>());
+      case Expression::SIMDShuffleId:
+        return emitSIMDShuffle(curr->cast<SIMDShuffle>());
+      case Expression::SIMDTernaryId:
+        return emitSIMDTernary(curr->cast<SIMDTernary>());
+      case Expression::SIMDShiftId:
+        return emitSIMDShift(curr->cast<SIMDShift>());
+      case Expression::SIMDLoadId:
+        return emitSIMDLoad(curr->cast<SIMDLoad>());
+      case Expression::SIMDLoadStoreLaneId:
+        return emitSIMDLoadStoreLane(curr->cast<SIMDLoadStoreLane>());
+      case Expression::AtomicRMWId:
+        return emitAtomicRMW(curr->cast<AtomicRMW>());
+      case Expression::AtomicCmpxchgId:
+        return emitAtomicCmpxchg(curr->cast<AtomicCmpxchg>());
+      case Expression::AtomicWaitId:
+        return emitAtomicWait(curr->cast<AtomicWait>());
+      case Expression::AtomicNotifyId:
+        return emitAtomicNotify(curr->cast<AtomicNotify>());
+      case Expression::AtomicFenceId:
+        return emitAtomicFence(curr->cast<AtomicFence>());
+      case Expression::PauseId:
+        return emitPause(curr->cast<Pause>());
+      case Expression::StructRMWId:
+        return emitStructRMW(curr->cast<StructRMW>());
+      case Expression::StructCmpxchgId:
+        return emitStructCmpxchg(curr->cast<StructCmpxchg>());
+      case Expression::StructWaitId:
+        return emitStructWait(curr->cast<StructWait>());
+      case Expression::WaitqueueNewId:
+        return emitWaitqueueNew(curr->cast<WaitqueueNew>());
+      case Expression::WaitqueueNotifyId:
+        return emitWaitqueueNotify(curr->cast<WaitqueueNotify>());
+      case Expression::PublishId:
+        return emitPublish(curr->cast<Publish>());
+      case Expression::ArrayRMWId:
+        return emitArrayRMW(curr->cast<ArrayRMW>());
+      case Expression::ArrayCmpxchgId:
+        return emitArrayCmpxchg(curr->cast<ArrayCmpxchg>());
+      case Expression::WideIntAddSubId:
+        return emitWideIntAddSub(curr->cast<WideIntAddSub>());
+      case Expression::WideIntMulId:
+        return emitWideIntMul(curr->cast<WideIntMul>());
       case Expression::ConstId:
         return emitConst(curr->cast<Const>());
       case Expression::UnaryId:
@@ -798,7 +672,7 @@ struct Lowerer {
         emitTrap();
         return nullptr;
       default:
-        WASM_UNREACHABLE("unexpected expression in Phase 3 lowerer");
+        WASM_UNREACHABLE("unexpected expression in Phase 4 lowerer");
     }
   }
 
@@ -833,6 +707,21 @@ struct Lowerer {
     }
     unsigned memIdx = state.memoryIndices.at(curr->memory);
     Memory* mem = state.memories[memIdx];
+    if (curr->isAtomic() || mem->shared) {
+      auto* call = builder.CreateCall(
+        state.getOrCreateSharedMemLoadFunc(curr->bytes,
+                                           curr->signed_,
+                                           curr->offset,
+                                           curr->align,
+                                           curr->order,
+                                           curr->type,
+                                           curr->memory),
+        {ptrIdx});
+      if (state.options.trapsNeverHappen) {
+        call->addFnAttr(llvm::Attribute::WillReturn);
+      }
+      return call;
+    }
     uint64_t offset = curr->offset.addr;
     if (isStaticMemOverflow(mem, offset, curr->bytes)) {
       emitTrap();
@@ -847,7 +736,9 @@ struct Lowerer {
 
     llvm::Value* addr = makeMemPtr(memIdx, ptrIdx, offset);
     llvm::Type* loadTy = nullptr;
-    if (curr->type == Type::f32) {
+    if (curr->type == Type::v128) {
+      loadTy = state.toLLVMType(Type::v128);
+    } else if (curr->type == Type::f32) {
       loadTy = builder.getFloatTy();
     } else if (curr->type == Type::f64) {
       loadTy = builder.getDoubleTy();
@@ -888,6 +779,20 @@ struct Lowerer {
 
     unsigned memIdx = state.memoryIndices.at(curr->memory);
     Memory* mem = state.memories[memIdx];
+    if (curr->isAtomic() || mem->shared) {
+      auto* call = builder.CreateCall(
+        state.getOrCreateSharedMemStoreFunc(curr->bytes,
+                                            curr->offset,
+                                            curr->align,
+                                            curr->order,
+                                            curr->valueType,
+                                            curr->memory),
+        {ptrIdx, val});
+      if (state.options.trapsNeverHappen) {
+        call->addFnAttr(llvm::Attribute::WillReturn);
+      }
+      return nullptr;
+    }
     uint64_t offset = curr->offset.addr;
     if (isStaticMemOverflow(mem, offset, curr->bytes)) {
       emitTrap();
@@ -942,9 +847,10 @@ struct Lowerer {
     if (isTerminated()) {
       return nullptr;
     }
-    if (state.options.trapsNeverHappen) {
-      unsigned dstIdx = state.memoryIndices.at(curr->destMemory);
-      unsigned srcIdx = state.memoryIndices.at(curr->sourceMemory);
+    unsigned dstIdx = state.memoryIndices.at(curr->destMemory);
+    unsigned srcIdx = state.memoryIndices.at(curr->sourceMemory);
+    if (state.options.trapsNeverHappen && !state.memories[dstIdx]->shared &&
+        !state.memories[srcIdx]->shared) {
       llvm::Value* dstPtr = makeMemPtr(dstIdx, dest, 0);
       llvm::Value* srcPtr = makeMemPtr(srcIdx, src, 0);
       // Wasm memory.copy permits overlapping regions -> memmove (NOT memcpy!).
@@ -970,8 +876,8 @@ struct Lowerer {
     if (isTerminated()) {
       return nullptr;
     }
-    if (state.options.trapsNeverHappen) {
-      unsigned memIdx = state.memoryIndices.at(curr->memory);
+    unsigned memIdx = state.memoryIndices.at(curr->memory);
+    if (state.options.trapsNeverHappen && !state.memories[memIdx]->shared) {
       llvm::Value* dstPtr = makeMemPtr(memIdx, dest, 0);
       llvm::Value* byteVal = builder.CreateTrunc(val, builder.getInt8Ty());
       builder.CreateMemSet(dstPtr, byteVal, size, llvm::Align(1));
@@ -2204,6 +2110,506 @@ struct Lowerer {
     return call;
   }
 
+  // ---- SIMD, Atomics, Shared-Everything, and Wide Arithmetic ----
+
+  llvm::Type* vecTy(llvm::Type* elemTy, unsigned lanes) {
+    return llvm::FixedVectorType::get(elemTy, lanes);
+  }
+
+  llvm::Value* asVec(llvm::Value* v, llvm::Type* elemTy, unsigned lanes) {
+    return builder.CreateBitCast(v, vecTy(elemTy, lanes));
+  }
+
+  llvm::Value* toV128(llvm::Value* v) {
+    return builder.CreateBitCast(v, state.toLLVMType(Type::v128));
+  }
+
+  llvm::Value* emitSIMDExtract(SIMDExtract* curr) {
+    llvm::Value* v = emit(curr->vec);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* idx = builder.getInt32(curr->index);
+    switch (curr->op) {
+      case ExtractLaneSVecI8x16:
+        return builder.CreateSExt(
+          builder.CreateExtractElement(asVec(v, builder.getInt8Ty(), 16), idx),
+          builder.getInt32Ty());
+      case ExtractLaneUVecI8x16:
+        return builder.CreateZExt(
+          builder.CreateExtractElement(asVec(v, builder.getInt8Ty(), 16), idx),
+          builder.getInt32Ty());
+      case ExtractLaneSVecI16x8:
+        return builder.CreateSExt(
+          builder.CreateExtractElement(asVec(v, builder.getInt16Ty(), 8), idx),
+          builder.getInt32Ty());
+      case ExtractLaneUVecI16x8:
+        return builder.CreateZExt(
+          builder.CreateExtractElement(asVec(v, builder.getInt16Ty(), 8), idx),
+          builder.getInt32Ty());
+      case ExtractLaneVecI32x4:
+        return builder.CreateExtractElement(asVec(v, builder.getInt32Ty(), 4),
+                                            idx);
+      case ExtractLaneVecI64x2:
+        return builder.CreateExtractElement(asVec(v, builder.getInt64Ty(), 2),
+                                            idx);
+      case ExtractLaneVecF32x4:
+        return builder.CreateExtractElement(asVec(v, builder.getFloatTy(), 4),
+                                            idx);
+      case ExtractLaneVecF64x2:
+        return builder.CreateExtractElement(asVec(v, builder.getDoubleTy(), 2),
+                                            idx);
+      default:
+        return builder.CreateCall(
+          state.getOrCreateSIMDExtractFunc(curr->op, curr->index, curr->type),
+          {v});
+    }
+  }
+
+  llvm::Value* emitSIMDReplace(SIMDReplace* curr) {
+    // Evaluation order: vec, then value.
+    llvm::Value* v = emit(curr->vec);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* idx = builder.getInt32(curr->index);
+    switch (curr->op) {
+      case ReplaceLaneVecI8x16:
+        return toV128(builder.CreateInsertElement(
+          asVec(v, builder.getInt8Ty(), 16),
+          builder.CreateTrunc(val, builder.getInt8Ty()),
+          idx));
+      case ReplaceLaneVecI16x8:
+        return toV128(builder.CreateInsertElement(
+          asVec(v, builder.getInt16Ty(), 8),
+          builder.CreateTrunc(val, builder.getInt16Ty()),
+          idx));
+      case ReplaceLaneVecI32x4:
+        return toV128(builder.CreateInsertElement(
+          asVec(v, builder.getInt32Ty(), 4), val, idx));
+      case ReplaceLaneVecI64x2:
+        return toV128(builder.CreateInsertElement(
+          asVec(v, builder.getInt64Ty(), 2), val, idx));
+      case ReplaceLaneVecF32x4:
+        return toV128(builder.CreateInsertElement(
+          asVec(v, builder.getFloatTy(), 4), val, idx));
+      case ReplaceLaneVecF64x2:
+        return toV128(builder.CreateInsertElement(
+          asVec(v, builder.getDoubleTy(), 2), val, idx));
+      default:
+        return builder.CreateCall(
+          state.getOrCreateSIMDReplaceFunc(
+            curr->op, curr->index, curr->value->type),
+          {v, val});
+    }
+  }
+
+  llvm::Value* emitSIMDShuffle(SIMDShuffle* curr) {
+    llvm::Value* l = emit(curr->left);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* r = emit(curr->right);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::SmallVector<int, 16> mask;
+    mask.reserve(16);
+    for (uint8_t m : curr->mask) {
+      mask.push_back(static_cast<int>(m));
+    }
+    return builder.CreateShuffleVector(l, r, mask);
+  }
+
+  llvm::Value* emitSIMDTernary(SIMDTernary* curr) {
+    llvm::Value* a = emit(curr->a);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* b = emit(curr->b);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* c = emit(curr->c);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->op == Bitselect) {
+      llvm::Value* allOnes = llvm::Constant::getAllOnesValue(a->getType());
+      llvm::Value* notC = builder.CreateXor(c, allOnes);
+      return builder.CreateOr(builder.CreateAnd(a, c),
+                              builder.CreateAnd(b, notC));
+    }
+    return builder.CreateCall(state.getOrCreateSIMDTernaryFunc(curr->op),
+                              {a, b, c});
+  }
+
+  llvm::Value* emitSIMDShift(SIMDShift* curr) {
+    llvm::Value* v = emit(curr->vec);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* s = emit(curr->shift);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    return builder.CreateCall(state.getOrCreateSIMDShiftFunc(curr->op), {v, s});
+  }
+
+  llvm::Value* emitSIMDLoad(SIMDLoad* curr) {
+    llvm::Value* ptrIdx = emit(curr->ptr);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateSIMDLoadFunc(
+        curr->op, curr->offset, curr->align, curr->memory),
+      {ptrIdx});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!state.wasmModule->getMemory(curr->memory)->shared) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa,
+                        state.tbaa.getMemoryTag(curr->memory));
+    }
+    return call;
+  }
+
+  llvm::Value* emitSIMDLoadStoreLane(SIMDLoadStoreLane* curr) {
+    // Evaluation order: ptr, then vec.
+    llvm::Value* ptrIdx = emit(curr->ptr);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* vec = emit(curr->vec);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    bool isStore = curr->isStore();
+    auto* call = builder.CreateCall(
+      state.getOrCreateSIMDLoadStoreLaneFunc(
+        curr->op, curr->offset, curr->align, curr->index, curr->memory, isStore),
+      {ptrIdx, vec});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!state.wasmModule->getMemory(curr->memory)->shared) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa,
+                        state.tbaa.getMemoryTag(curr->memory));
+    }
+    return isStore ? nullptr : static_cast<llvm::Value*>(call);
+  }
+
+  llvm::Value* emitAtomicRMW(AtomicRMW* curr) {
+    // Evaluation order: ptr, then value.
+    llvm::Value* ptrIdx = emit(curr->ptr);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateAtomicRMWFunc(curr->op,
+                                     curr->bytes,
+                                     curr->offset,
+                                     curr->order,
+                                     curr->type,
+                                     curr->memory),
+      {ptrIdx, val});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitAtomicCmpxchg(AtomicCmpxchg* curr) {
+    // Evaluation order: ptr, expected, replacement.
+    llvm::Value* ptrIdx = emit(curr->ptr);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* expected = emit(curr->expected);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* repl = emit(curr->replacement);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateAtomicCmpxchgFunc(
+        curr->bytes, curr->offset, curr->order, curr->type, curr->memory),
+      {ptrIdx, expected, repl});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitAtomicWait(AtomicWait* curr) {
+    // Evaluation order: ptr, expected, timeout.
+    llvm::Value* ptrIdx = emit(curr->ptr);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* expected = emit(curr->expected);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* timeout = emit(curr->timeout);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateAtomicWaitFunc(
+        curr->offset, curr->expectedType, curr->memory),
+      {ptrIdx, expected, timeout});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitAtomicNotify(AtomicNotify* curr) {
+    // Evaluation order: ptr, notifyCount.
+    llvm::Value* ptrIdx = emit(curr->ptr);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* count = emit(curr->notifyCount);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateAtomicNotifyFunc(curr->offset, curr->memory),
+      {ptrIdx, count});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitAtomicFence(AtomicFence* curr) {
+    builder.CreateCall(state.getOrCreateAtomicFenceFunc(curr->order));
+    return nullptr;
+  }
+
+  llvm::Value* emitPause(Pause*) {
+    builder.CreateCall(state.getOrCreatePauseFunc());
+    return nullptr;
+  }
+
+  llvm::Value* emitStructRMW(StructRMW* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* v = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateStructRMWFunc(curr->op, ht, curr->index, curr->order),
+      {r, v});
+    if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitStructCmpxchg(StructCmpxchg* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* expected = emit(curr->expected);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* repl = emit(curr->replacement);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateStructCmpxchgFunc(ht, curr->index, curr->order),
+      {r, expected, repl});
+    if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitStructWait(StructWait* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* wq = emit(curr->waitqueue);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* expected = emit(curr->expected);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* timeout = emit(curr->timeout);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef() || curr->waitqueue->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateStructWaitFunc(ht, curr->index),
+      {r, wq, expected, timeout});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitWaitqueueNew(WaitqueueNew*) {
+    return builder.CreateCall(state.getOrCreateWaitqueueNewFunc());
+  }
+
+  llvm::Value* emitWaitqueueNotify(WaitqueueNotify* curr) {
+    llvm::Value* wq = emit(curr->waitqueue);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* count = emit(curr->count);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->waitqueue->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(state.getOrCreateWaitqueueNotifyFunc(),
+                                    {wq, count});
+    if (curr->waitqueue->type.isNonNullableRef() ||
+        state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitPublish(Publish* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    return builder.CreateCall(state.getOrCreatePublishFunc(curr->type), {r});
+  }
+
+  llvm::Value* emitArrayRMW(ArrayRMW* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* idx = emit(curr->index);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateArrayRMWFunc(curr->op, ht, curr->order), {r, idx, val});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitArrayCmpxchg(ArrayCmpxchg* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* idx = emit(curr->index);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* expected = emit(curr->expected);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* repl = emit(curr->replacement);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateArrayCmpxchgFunc(ht, curr->order),
+      {r, idx, expected, repl});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitWideIntAddSub(WideIntAddSub* curr) {
+    llvm::Value* ll = emit(curr->leftLow);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* lh = emit(curr->leftHigh);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* rl = emit(curr->rightLow);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* rh = emit(curr->rightHigh);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    return builder.CreateCall(state.getOrCreateWideIntAddSubFunc(curr->op),
+                              {ll, lh, rl, rh});
+  }
+
+  llvm::Value* emitWideIntMul(WideIntMul* curr) {
+    llvm::Value* l = emit(curr->left);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* r = emit(curr->right);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    return builder.CreateCall(state.getOrCreateWideIntMulFunc(curr->op), {l, r});
+  }
+
   llvm::Value* emitBlock(Block* curr) {
     if (!curr->name.is()) {
       llvm::Value* lastVal = nullptr;
@@ -2618,8 +3024,73 @@ struct Lowerer {
           return builder.CreateFPToUI(v, i64Ty);
         }
         return builder.CreateCall(state.getOrCreateTruncFunc(curr->op), {v});
+      // Native SIMD unary ops.
+      case NotVec128:
+        return builder.CreateXor(v, llvm::Constant::getAllOnesValue(v->getType()));
+      case SplatVecI8x16:
+        return toV128(builder.CreateVectorSplat(16, builder.CreateTrunc(v, i8Ty)));
+      case SplatVecI16x8:
+        return toV128(builder.CreateVectorSplat(8, builder.CreateTrunc(v, i16Ty)));
+      case SplatVecI32x4:
+        return toV128(builder.CreateVectorSplat(4, v));
+      case SplatVecI64x2:
+        return toV128(builder.CreateVectorSplat(2, v));
+      case SplatVecF32x4:
+        return toV128(builder.CreateVectorSplat(4, v));
+      case SplatVecF64x2:
+        return toV128(builder.CreateVectorSplat(2, v));
+      case NegVecI8x16: {
+        auto* vt = vecTy(i8Ty, 16);
+        return toV128(builder.CreateSub(llvm::Constant::getNullValue(vt),
+                                        builder.CreateBitCast(v, vt)));
+      }
+      case NegVecI16x8: {
+        auto* vt = vecTy(i16Ty, 8);
+        return toV128(builder.CreateSub(llvm::Constant::getNullValue(vt),
+                                        builder.CreateBitCast(v, vt)));
+      }
+      case NegVecI32x4: {
+        auto* vt = vecTy(i32Ty, 4);
+        return toV128(builder.CreateSub(llvm::Constant::getNullValue(vt),
+                                        builder.CreateBitCast(v, vt)));
+      }
+      case NegVecI64x2: {
+        auto* vt = vecTy(i64Ty, 2);
+        return toV128(builder.CreateSub(llvm::Constant::getNullValue(vt),
+                                        builder.CreateBitCast(v, vt)));
+      }
+      case NegVecF32x4:
+        return toV128(builder.CreateFNeg(asVec(v, f32Ty, 4)));
+      case NegVecF64x2:
+        return toV128(builder.CreateFNeg(asVec(v, f64Ty, 2)));
+      case AbsVecF32x4: {
+        auto* vt = vecTy(f32Ty, 4);
+        return toV128(builder.CreateIntrinsic(
+          llvm::Intrinsic::fabs, {vt}, {builder.CreateBitCast(v, vt)}));
+      }
+      case AbsVecF64x2: {
+        auto* vt = vecTy(f64Ty, 2);
+        return toV128(builder.CreateIntrinsic(
+          llvm::Intrinsic::fabs, {vt}, {builder.CreateBitCast(v, vt)}));
+      }
+      case SqrtVecF32x4: {
+        auto* vt = vecTy(f32Ty, 4);
+        auto* res = builder.CreateIntrinsic(
+          llvm::Intrinsic::sqrt, {vt}, {builder.CreateBitCast(v, vt)});
+        maybeApplyFastMath(res);
+        return toV128(res);
+      }
+      case SqrtVecF64x2: {
+        auto* vt = vecTy(f64Ty, 2);
+        auto* res = builder.CreateIntrinsic(
+          llvm::Intrinsic::sqrt, {vt}, {builder.CreateBitCast(v, vt)});
+        maybeApplyFastMath(res);
+        return toV128(res);
+      }
       default:
-        WASM_UNREACHABLE("unexpected unary op in Phase 2");
+        return builder.CreateCall(
+          state.getOrCreateSIMDUnaryFunc(curr->op, curr->value->type, curr->type),
+          {v});
     }
   }
 
@@ -2810,8 +3281,100 @@ struct Lowerer {
       case GeFloat32:
       case GeFloat64:
         return emitFCmp(llvm::FCmpInst::FCMP_OGE);
+      // Native SIMD binary ops.
+      case AndVec128:
+        return builder.CreateAnd(l, r);
+      case OrVec128:
+        return builder.CreateOr(l, r);
+      case XorVec128:
+        return builder.CreateXor(l, r);
+      case AndNotVec128:
+        return builder.CreateAnd(
+          l, builder.CreateXor(r, llvm::Constant::getAllOnesValue(r->getType())));
+      case AddVecI8x16:
+        return builder.CreateAdd(l, r);
+      case SubVecI8x16:
+        return builder.CreateSub(l, r);
+      case AddVecI16x8:
+        return toV128(builder.CreateAdd(asVec(l, builder.getInt16Ty(), 8),
+                                        asVec(r, builder.getInt16Ty(), 8)));
+      case SubVecI16x8:
+        return toV128(builder.CreateSub(asVec(l, builder.getInt16Ty(), 8),
+                                        asVec(r, builder.getInt16Ty(), 8)));
+      case MulVecI16x8:
+        return toV128(builder.CreateMul(asVec(l, builder.getInt16Ty(), 8),
+                                        asVec(r, builder.getInt16Ty(), 8)));
+      case AddVecI32x4:
+        return toV128(builder.CreateAdd(asVec(l, builder.getInt32Ty(), 4),
+                                        asVec(r, builder.getInt32Ty(), 4)));
+      case SubVecI32x4:
+        return toV128(builder.CreateSub(asVec(l, builder.getInt32Ty(), 4),
+                                        asVec(r, builder.getInt32Ty(), 4)));
+      case MulVecI32x4:
+        return toV128(builder.CreateMul(asVec(l, builder.getInt32Ty(), 4),
+                                        asVec(r, builder.getInt32Ty(), 4)));
+      case AddVecI64x2:
+        return toV128(builder.CreateAdd(asVec(l, builder.getInt64Ty(), 2),
+                                        asVec(r, builder.getInt64Ty(), 2)));
+      case SubVecI64x2:
+        return toV128(builder.CreateSub(asVec(l, builder.getInt64Ty(), 2),
+                                        asVec(r, builder.getInt64Ty(), 2)));
+      case MulVecI64x2:
+        return toV128(builder.CreateMul(asVec(l, builder.getInt64Ty(), 2),
+                                        asVec(r, builder.getInt64Ty(), 2)));
+      case AddVecF32x4: {
+        auto* res = builder.CreateFAdd(asVec(l, builder.getFloatTy(), 4),
+                                       asVec(r, builder.getFloatTy(), 4));
+        maybeApplyFastMath(res);
+        return toV128(res);
+      }
+      case SubVecF32x4: {
+        auto* res = builder.CreateFSub(asVec(l, builder.getFloatTy(), 4),
+                                       asVec(r, builder.getFloatTy(), 4));
+        maybeApplyFastMath(res);
+        return toV128(res);
+      }
+      case MulVecF32x4: {
+        auto* res = builder.CreateFMul(asVec(l, builder.getFloatTy(), 4),
+                                       asVec(r, builder.getFloatTy(), 4));
+        maybeApplyFastMath(res);
+        return toV128(res);
+      }
+      case DivVecF32x4: {
+        auto* res = builder.CreateFDiv(asVec(l, builder.getFloatTy(), 4),
+                                       asVec(r, builder.getFloatTy(), 4));
+        maybeApplyFastMath(res);
+        return toV128(res);
+      }
+      case AddVecF64x2: {
+        auto* res = builder.CreateFAdd(asVec(l, builder.getDoubleTy(), 2),
+                                       asVec(r, builder.getDoubleTy(), 2));
+        maybeApplyFastMath(res);
+        return toV128(res);
+      }
+      case SubVecF64x2: {
+        auto* res = builder.CreateFSub(asVec(l, builder.getDoubleTy(), 2),
+                                       asVec(r, builder.getDoubleTy(), 2));
+        maybeApplyFastMath(res);
+        return toV128(res);
+      }
+      case MulVecF64x2: {
+        auto* res = builder.CreateFMul(asVec(l, builder.getDoubleTy(), 2),
+                                       asVec(r, builder.getDoubleTy(), 2));
+        maybeApplyFastMath(res);
+        return toV128(res);
+      }
+      case DivVecF64x2: {
+        auto* res = builder.CreateFDiv(asVec(l, builder.getDoubleTy(), 2),
+                                       asVec(r, builder.getDoubleTy(), 2));
+        maybeApplyFastMath(res);
+        return toV128(res);
+      }
       default:
-        WASM_UNREACHABLE("unexpected binary op in Phase 2");
+        return builder.CreateCall(
+          state.getOrCreateSIMDBinaryFunc(
+            curr->op, curr->left->type, curr->right->type, curr->type),
+          {l, r});
     }
   }
 

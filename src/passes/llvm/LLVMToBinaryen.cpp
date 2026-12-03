@@ -74,6 +74,9 @@ bool isSupportedMemLoadStoreType(const llvm::Type* ty) {
 }
 
 unsigned memAccessBytes(const llvm::Type* ty) {
+  if (ty->isVectorTy()) {
+    return 16;
+  }
   if (ty->isFloatTy()) {
     return 4;
   }
@@ -212,10 +215,30 @@ struct Lifter {
     return ptrTy && isRefAddrSpace(ptrTy->getAddressSpace());
   }
 
+  bool isSupportedVec128Type(const llvm::Type* ty) const {
+    if (!state.wasmModule->features.hasSIMD()) {
+      return false;
+    }
+    auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(ty);
+    if (!vt) {
+      return false;
+    }
+    unsigned n = vt->getNumElements();
+    const llvm::Type* elem = vt->getElementType();
+    return (n == 16 && elem->isIntegerTy(8)) ||
+           (n == 8 && elem->isIntegerTy(16)) ||
+           (n == 4 && (elem->isIntegerTy(32) || elem->isFloatTy())) ||
+           (n == 2 && (elem->isIntegerTy(64) || elem->isDoubleTy()));
+  }
+
+  bool isSupportedLoadStoreType(const llvm::Type* ty) const {
+    return isSupportedMemLoadStoreType(ty) || isSupportedVec128Type(ty);
+  }
+
   bool isSupportedSingleValueType(const llvm::Type* ty) const {
     return !ty->isVoidTy() &&
            (isSupportedScalarType(ty) || isSupportedLinearMemPtr(ty) ||
-            isSupportedRefPtr(ty));
+            isSupportedRefPtr(ty) || isSupportedVec128Type(ty));
   }
 
   bool isSupportedTupleStruct(const llvm::Type* ty) const {
@@ -245,6 +268,9 @@ struct Lifter {
     }
     if (ty->isDoubleTy()) {
       return Type::f64;
+    }
+    if (ty->isVectorTy()) {
+      return Type::v128;
     }
     if (auto* intTy = llvm::dyn_cast<llvm::IntegerType>(ty)) {
       return intTy->getBitWidth() <= 32 ? Type::i32 : Type::i64;
@@ -325,17 +351,52 @@ struct Lifter {
 
   bool isSupportedIntrinsic(llvm::Intrinsic::ID id,
                             const llvm::CallBase* call) const {
+    const llvm::Type* ty = call->getType();
+    auto isVecFP = [&](const llvm::Type* t) {
+      if (!isSupportedVec128Type(t)) {
+        return false;
+      }
+      const llvm::Type* elem = llvm::cast<llvm::FixedVectorType>(t)->getElementType();
+      return elem->isFloatTy() || elem->isDoubleTy();
+    };
+    auto isVecInt = [&](const llvm::Type* t, bool allowI64) {
+      if (!isSupportedVec128Type(t)) {
+        return false;
+      }
+      const llvm::Type* elem = llvm::cast<llvm::FixedVectorType>(t)->getElementType();
+      if (!elem->isIntegerTy()) {
+        return false;
+      }
+      return allowI64 || elem->getIntegerBitWidth() < 64;
+    };
+
     switch (id) {
       case llvm::Intrinsic::abs:
+        return isSupportedScalarType(ty) || isVecInt(ty, /*allowI64=*/true);
       case llvm::Intrinsic::smin:
       case llvm::Intrinsic::smax:
       case llvm::Intrinsic::umin:
       case llvm::Intrinsic::umax:
+        return isSupportedScalarType(ty) || isVecInt(ty, /*allowI64=*/false);
+      case llvm::Intrinsic::ctpop:
+        if (isSupportedScalarType(ty)) {
+          return true;
+        }
+        return isSupportedVec128Type(ty) &&
+               llvm::cast<llvm::FixedVectorType>(ty)->getElementType()->isIntegerTy(8);
+      case llvm::Intrinsic::minimum:
+      case llvm::Intrinsic::maximum:
+      case llvm::Intrinsic::fabs:
+      case llvm::Intrinsic::ceil:
+      case llvm::Intrinsic::floor:
+      case llvm::Intrinsic::trunc:
+      case llvm::Intrinsic::roundeven:
+      case llvm::Intrinsic::sqrt:
+        return isSupportedScalarType(ty) || isVecFP(ty);
       case llvm::Intrinsic::fshl:
       case llvm::Intrinsic::fshr:
       case llvm::Intrinsic::ctlz:
       case llvm::Intrinsic::cttz:
-      case llvm::Intrinsic::ctpop:
       case llvm::Intrinsic::bswap:
       case llvm::Intrinsic::bitreverse:
       case llvm::Intrinsic::scmp:
@@ -346,30 +407,22 @@ struct Lifter {
       case llvm::Intrinsic::ssub_sat:
       case llvm::Intrinsic::ushl_sat:
       case llvm::Intrinsic::sshl_sat:
-      case llvm::Intrinsic::minimum:
-      case llvm::Intrinsic::maximum:
       case llvm::Intrinsic::minnum:
       case llvm::Intrinsic::maxnum:
       case llvm::Intrinsic::minimumnum:
       case llvm::Intrinsic::maximumnum:
-      case llvm::Intrinsic::fabs:
       case llvm::Intrinsic::copysign:
-      case llvm::Intrinsic::ceil:
-      case llvm::Intrinsic::floor:
-      case llvm::Intrinsic::trunc:
-      case llvm::Intrinsic::roundeven:
-      case llvm::Intrinsic::sqrt:
       case llvm::Intrinsic::fptosi_sat:
       case llvm::Intrinsic::fptoui_sat:
       case llvm::Intrinsic::fmuladd:
-        return isSupportedScalarType(call->getType());
+        return isSupportedScalarType(ty);
       case llvm::Intrinsic::uadd_with_overflow:
       case llvm::Intrinsic::sadd_with_overflow:
       case llvm::Intrinsic::usub_with_overflow:
       case llvm::Intrinsic::ssub_with_overflow:
       case llvm::Intrinsic::umul_with_overflow:
       case llvm::Intrinsic::smul_with_overflow:
-        return isSupportedOverflowStruct(call->getType());
+        return isSupportedOverflowStruct(ty);
       case llvm::Intrinsic::memcpy:
       case llvm::Intrinsic::memmove: {
         if (!state.wasmModule->features.hasBulkMemory()) {
@@ -422,8 +475,25 @@ struct Lifter {
       return isSupportedLinearMemPtr(cpn->getType()) ||
              isSupportedRefPtr(cpn->getType());
     }
+    if (auto* cdv = llvm::dyn_cast<llvm::ConstantDataVector>(v)) {
+      return isSupportedVec128Type(cdv->getType());
+    }
+    if (auto* cv = llvm::dyn_cast<llvm::ConstantVector>(v)) {
+      if (!isSupportedVec128Type(cv->getType())) {
+        return false;
+      }
+      for (const auto& op : cv->operands()) {
+        if (!llvm::isa<llvm::ConstantInt>(op.get()) &&
+            !llvm::isa<llvm::ConstantFP>(op.get()) &&
+            !llvm::isa<llvm::UndefValue>(op.get())) {
+          return false;
+        }
+      }
+      return true;
+    }
     if (auto* caz = llvm::dyn_cast<llvm::ConstantAggregateZero>(v)) {
-      return isSupportedTupleStruct(caz->getType());
+      return isSupportedTupleStruct(caz->getType()) ||
+             isSupportedVec128Type(caz->getType());
     }
     if (auto* cs = llvm::dyn_cast<llvm::ConstantStruct>(v)) {
       if (!isSupportedTupleStruct(cs->getType())) {
@@ -454,13 +524,19 @@ struct Lifter {
         if (isSupportedRefPtr(srcTy) || isSupportedRefPtr(dstTy)) {
           return srcTy == dstTy && isValueSupported(ce->getOperand(0));
         }
+        if (srcTy->isVectorTy() || dstTy->isVectorTy()) {
+          return isSupportedVec128Type(srcTy) && isSupportedVec128Type(dstTy) &&
+                 isValueSupported(ce->getOperand(0));
+        }
         return isSupportedSingleValueType(dstTy) &&
                isValueSupported(ce->getOperand(0));
       }
       if (ce->getOpcode() == llvm::Instruction::PtrToInt ||
           ce->getOpcode() == llvm::Instruction::IntToPtr) {
         if (isSupportedRefPtr(ce->getOperand(0)->getType()) ||
-            isSupportedRefPtr(ce->getType())) {
+            isSupportedRefPtr(ce->getType()) ||
+            ce->getOperand(0)->getType()->isVectorTy() ||
+            ce->getType()->isVectorTy()) {
           return false;
         }
         return isSupportedSingleValueType(ce->getType()) &&
@@ -493,24 +569,63 @@ struct Lifter {
           case llvm::Instruction::Br:
           case llvm::Instruction::Switch:
           case llvm::Instruction::Unreachable:
+          case llvm::Instruction::PHI:
+          case llvm::Instruction::Freeze:
+            break;
           case llvm::Instruction::Add:
           case llvm::Instruction::Sub:
-          case llvm::Instruction::Mul:
-          case llvm::Instruction::UDiv:
-          case llvm::Instruction::SDiv:
-          case llvm::Instruction::URem:
-          case llvm::Instruction::SRem:
-          case llvm::Instruction::Shl:
-          case llvm::Instruction::LShr:
-          case llvm::Instruction::AShr:
           case llvm::Instruction::And:
           case llvm::Instruction::Or:
           case llvm::Instruction::Xor:
+            if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType())) {
+              if (!isSupportedVec128Type(vt) ||
+                  !vt->getElementType()->isIntegerTy()) {
+                return false;
+              }
+            }
+            break;
+          case llvm::Instruction::Mul:
+            if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType())) {
+              if (!isSupportedVec128Type(vt) ||
+                  !vt->getElementType()->isIntegerTy() ||
+                  vt->getElementType()->isIntegerTy(8)) {
+                return false;
+              }
+            }
+            break;
           case llvm::Instruction::FNeg:
           case llvm::Instruction::FAdd:
           case llvm::Instruction::FSub:
           case llvm::Instruction::FMul:
           case llvm::Instruction::FDiv:
+            if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType())) {
+              if (!isSupportedVec128Type(vt) ||
+                  (!vt->getElementType()->isFloatTy() &&
+                   !vt->getElementType()->isDoubleTy())) {
+                return false;
+              }
+            }
+            break;
+          case llvm::Instruction::Shl:
+          case llvm::Instruction::LShr:
+          case llvm::Instruction::AShr:
+            if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType())) {
+              if (!isSupportedVec128Type(vt) ||
+                  !vt->getElementType()->isIntegerTy()) {
+                return false;
+              }
+              auto* c = llvm::dyn_cast<llvm::Constant>(inst.getOperand(1));
+              auto* sv = c ? c->getSplatValue() : nullptr;
+              auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(sv);
+              if (!ci) {
+                return false;
+              }
+            }
+            break;
+          case llvm::Instruction::UDiv:
+          case llvm::Instruction::SDiv:
+          case llvm::Instruction::URem:
+          case llvm::Instruction::SRem:
           case llvm::Instruction::Trunc:
           case llvm::Instruction::ZExt:
           case llvm::Instruction::SExt:
@@ -521,10 +636,47 @@ struct Lifter {
           case llvm::Instruction::FPTrunc:
           case llvm::Instruction::FPExt:
           case llvm::Instruction::FCmp:
-          case llvm::Instruction::PHI:
-          case llvm::Instruction::Select:
-          case llvm::Instruction::Freeze:
+            if (inst.getType()->isVectorTy() ||
+                inst.getOperand(0)->getType()->isVectorTy()) {
+              return false;
+            }
             break;
+          case llvm::Instruction::Select: {
+            auto* sel = llvm::cast<llvm::SelectInst>(&inst);
+            if (sel->getCondition()->getType()->isVectorTy()) {
+              return false;
+            }
+            break;
+          }
+          case llvm::Instruction::ExtractElement: {
+            auto* ee = llvm::cast<llvm::ExtractElementInst>(&inst);
+            auto* idx = llvm::dyn_cast<llvm::ConstantInt>(ee->getIndexOperand());
+            auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(
+              ee->getVectorOperand()->getType());
+            if (!vt || !isSupportedVec128Type(vt) || !idx ||
+                idx->getZExtValue() >= vt->getNumElements()) {
+              return false;
+            }
+            break;
+          }
+          case llvm::Instruction::InsertElement: {
+            auto* ie = llvm::cast<llvm::InsertElementInst>(&inst);
+            auto* idx = llvm::dyn_cast<llvm::ConstantInt>(ie->getOperand(2));
+            auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(ie->getType());
+            if (!vt || !isSupportedVec128Type(vt) || !idx ||
+                idx->getZExtValue() >= vt->getNumElements()) {
+              return false;
+            }
+            break;
+          }
+          case llvm::Instruction::ShuffleVector: {
+            auto* sv = llvm::cast<llvm::ShuffleVectorInst>(&inst);
+            if (!isSupportedVec128Type(sv->getType()) ||
+                !isSupportedVec128Type(sv->getOperand(0)->getType())) {
+              return false;
+            }
+            break;
+          }
           case llvm::Instruction::BitCast: {
             auto* srcTy = inst.getOperand(0)->getType();
             auto* dstTy = inst.getType();
@@ -532,11 +684,19 @@ struct Lifter {
               if (srcTy != dstTy) {
                 return false;
               }
+            } else if (srcTy->isVectorTy() || dstTy->isVectorTy()) {
+              if (!isSupportedVec128Type(srcTy) || !isSupportedVec128Type(dstTy)) {
+                return false;
+              }
             }
             break;
           }
           case llvm::Instruction::ICmp: {
             auto* icmp = llvm::cast<llvm::ICmpInst>(&inst);
+            if (icmp->getType()->isVectorTy() ||
+                icmp->getOperand(0)->getType()->isVectorTy()) {
+              return false;
+            }
             if (isSupportedRefPtr(icmp->getOperand(0)->getType())) {
               auto pred = icmp->getPredicate();
               if (pred != llvm::CmpInst::ICMP_EQ &&
@@ -578,7 +738,7 @@ struct Lifter {
                 return false;
               }
             } else if (isSupportedLinearMemPtr(ptr->getType())) {
-              if (!isSupportedMemLoadStoreType(ld->getType())) {
+              if (!isSupportedLoadStoreType(ld->getType())) {
                 return false;
               }
             } else {
@@ -603,7 +763,7 @@ struct Lifter {
                 return false;
               }
             } else if (isSupportedLinearMemPtr(ptr->getType())) {
-              if (!isSupportedMemLoadStoreType(st->getValueOperand()->getType())) {
+              if (!isSupportedLoadStoreType(st->getValueOperand()->getType())) {
                 return false;
               }
             } else {
@@ -836,6 +996,28 @@ struct Lifter {
                   Type rTy = getRecoveredType(call->getArgOperand(0));
                   if (rTy.isRef()) {
                     changed |= setRefType(call, rTy.with(NonNullable));
+                  }
+                } else if (info.kind == OpaqueOpKind::Publish) {
+                  Type rTy = getRecoveredType(call->getArgOperand(0));
+                  if (rTy.isRef()) {
+                    changed |= setRefType(call, rTy);
+                  }
+                } else if (info.kind == OpaqueOpKind::StructRMW ||
+                           info.kind == OpaqueOpKind::StructCmpxchg) {
+                  Type rTy = getRecoveredType(call->getArgOperand(0));
+                  if (rTy.isRef() && !rTy.isBottomRef() &&
+                      rTy.getHeapType().isStruct()) {
+                    changed |= setRefType(
+                      call,
+                      rTy.getHeapType().getStruct().fields[info.fieldIdx].type);
+                  }
+                } else if (info.kind == OpaqueOpKind::ArrayRMW ||
+                           info.kind == OpaqueOpKind::ArrayCmpxchg) {
+                  Type rTy = getRecoveredType(call->getArgOperand(0));
+                  if (rTy.isRef() && !rTy.isBottomRef() &&
+                      rTy.getHeapType().isArray()) {
+                    changed |= setRefType(
+                      call, rTy.getHeapType().getArray().element.type);
                   }
                 } else if (info.kind == OpaqueOpKind::CallRef) {
                   const llvm::Value* tgt =
@@ -1277,6 +1459,51 @@ struct Lifter {
               return false;
             }
             break;
+          case OpaqueOpKind::StructRMW:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable)) ||
+                !checkSub(call->getArgOperand(1),
+                          info.heapType.getStruct().fields[info.fieldIdx].type)) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::StructCmpxchg:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable)) ||
+                !checkSub(call->getArgOperand(1),
+                          info.heapType.getStruct().fields[info.fieldIdx].type) ||
+                !checkSub(call->getArgOperand(2),
+                          info.heapType.getStruct().fields[info.fieldIdx].type)) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::StructWait:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable)) ||
+                !checkSub(call->getArgOperand(1),
+                          Type(HeapTypes::sharedWaitqueue, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::WaitqueueNotify:
+            if (!checkSub(call->getArgOperand(0),
+                          Type(HeapTypes::sharedWaitqueue, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::ArrayRMW:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable)) ||
+                !checkSub(call->getArgOperand(2),
+                          info.heapType.getArray().element.type)) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::ArrayCmpxchg:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable)) ||
+                !checkSub(call->getArgOperand(2),
+                          info.heapType.getArray().element.type) ||
+                !checkSub(call->getArgOperand(3),
+                          info.heapType.getArray().element.type)) {
+              return false;
+            }
+            break;
           default:
             break;
         }
@@ -1523,6 +1750,34 @@ struct Lifter {
       unsigned memIdx = linearMemIndex(as);
       return makeIntConst(state.memories[memIdx]->is64() ? 64 : 32, 0);
     }
+    if (v->getType()->isVectorTy() &&
+        (llvm::isa<llvm::ConstantDataVector>(v) ||
+         llvm::isa<llvm::ConstantVector>(v) ||
+         llvm::isa<llvm::ConstantAggregateZero>(v))) {
+      uint8_t bytes[16] = {};
+      if (!llvm::isa<llvm::ConstantAggregateZero>(v) &&
+          !llvm::isa<llvm::UndefValue>(v)) {
+        auto* vt = llvm::cast<llvm::FixedVectorType>(v->getType());
+        auto* c = llvm::cast<llvm::Constant>(v);
+        unsigned lanes = vt->getNumElements();
+        unsigned laneBytes = 16 / lanes;
+        for (unsigned i = 0; i < lanes; ++i) {
+          llvm::Constant* elem = c->getAggregateElement(i);
+          uint64_t bits = 0;
+          if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(elem)) {
+            bits = ci->getZExtValue();
+          } else if (auto* cfp =
+                       llvm::dyn_cast_or_null<llvm::ConstantFP>(elem)) {
+            bits = cfp->getValueAPF().bitcastToAPInt().getZExtValue();
+          }
+          for (unsigned b = 0; b < laneBytes; ++b) {
+            bytes[i * laneBytes + b] =
+              static_cast<uint8_t>((bits >> (b * 8)) & 0xFF);
+          }
+        }
+      }
+      return builder.makeConst(Literal(bytes));
+    }
     if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
       if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ce)) {
         return lowerGEPOffset(gep);
@@ -1532,7 +1787,8 @@ struct Lifter {
         auto* dstTy = ce->getType();
         Expression* inner = getVal(ce->getOperand(0));
         if (srcTy == dstTy ||
-            (isSupportedLinearMemPtr(srcTy) && isSupportedLinearMemPtr(dstTy))) {
+            (isSupportedLinearMemPtr(srcTy) && isSupportedLinearMemPtr(dstTy)) ||
+            (isSupportedVec128Type(srcTy) && isSupportedVec128Type(dstTy))) {
           return inner;
         }
         if (srcTy->isFloatTy() && dstTy->isIntegerTy(32)) {
@@ -2276,6 +2532,157 @@ struct Lifter {
         return builder.makeStringSliceWTF(getVal(call->getArgOperand(0)),
                                           getVal(call->getArgOperand(1)),
                                           getVal(call->getArgOperand(2)));
+      case OpaqueOpKind::SIMDUnary:
+        return builder.makeUnary(info.unaryOp, getVal(call->getArgOperand(0)));
+      case OpaqueOpKind::SIMDBinary:
+        return builder.makeBinary(info.binaryOp,
+                                  getVal(call->getArgOperand(0)),
+                                  getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::SIMDTernary:
+        return builder.makeSIMDTernary(info.simdTernaryOp,
+                                       getVal(call->getArgOperand(0)),
+                                       getVal(call->getArgOperand(1)),
+                                       getVal(call->getArgOperand(2)));
+      case OpaqueOpKind::SIMDShift:
+        return builder.makeSIMDShift(info.simdShiftOp,
+                                     getVal(call->getArgOperand(0)),
+                                     getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::SIMDExtract:
+        return builder.makeSIMDExtract(
+          info.simdExtractOp, getVal(call->getArgOperand(0)), info.laneIdx);
+      case OpaqueOpKind::SIMDReplace:
+        return builder.makeSIMDReplace(info.simdReplaceOp,
+                                       getVal(call->getArgOperand(0)),
+                                       info.laneIdx,
+                                       getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::SIMDLoad:
+        return builder.makeSIMDLoad(info.simdLoadOp,
+                                    info.offset,
+                                    info.align,
+                                    getVal(call->getArgOperand(0)),
+                                    info.name);
+      case OpaqueOpKind::SIMDLoadStoreLane:
+        return builder.makeSIMDLoadStoreLane(info.simdLoadStoreLaneOp,
+                                             info.offset,
+                                             info.align,
+                                             info.laneIdx,
+                                             getVal(call->getArgOperand(0)),
+                                             getVal(call->getArgOperand(1)),
+                                             info.name);
+      case OpaqueOpKind::SharedMemLoad:
+        if (info.order != MemoryOrder::Unordered) {
+          return builder.makeAtomicLoad(info.bytes,
+                                        info.offset,
+                                        getVal(call->getArgOperand(0)),
+                                        info.resultType,
+                                        info.name,
+                                        info.order);
+        }
+        return builder.makeLoad(info.bytes,
+                                info.signed_,
+                                info.offset,
+                                info.align,
+                                getVal(call->getArgOperand(0)),
+                                info.resultType,
+                                info.name);
+      case OpaqueOpKind::SharedMemStore:
+        if (info.order != MemoryOrder::Unordered) {
+          return builder.makeAtomicStore(info.bytes,
+                                         info.offset,
+                                         getVal(call->getArgOperand(0)),
+                                         getVal(call->getArgOperand(1)),
+                                         info.targetType,
+                                         info.name,
+                                         info.order);
+        }
+        return builder.makeStore(info.bytes,
+                                 info.offset,
+                                 info.align,
+                                 getVal(call->getArgOperand(0)),
+                                 getVal(call->getArgOperand(1)),
+                                 info.targetType,
+                                 info.name);
+      case OpaqueOpKind::AtomicRMW:
+        return builder.makeAtomicRMW(info.atomicRMWOp,
+                                     info.bytes,
+                                     info.offset,
+                                     getVal(call->getArgOperand(0)),
+                                     getVal(call->getArgOperand(1)),
+                                     info.resultType,
+                                     info.name,
+                                     info.order);
+      case OpaqueOpKind::AtomicCmpxchg:
+        return builder.makeAtomicCmpxchg(info.bytes,
+                                         info.offset,
+                                         getVal(call->getArgOperand(0)),
+                                         getVal(call->getArgOperand(1)),
+                                         getVal(call->getArgOperand(2)),
+                                         info.resultType,
+                                         info.name,
+                                         info.order);
+      case OpaqueOpKind::AtomicWait:
+        return builder.makeAtomicWait(getVal(call->getArgOperand(0)),
+                                      getVal(call->getArgOperand(1)),
+                                      getVal(call->getArgOperand(2)),
+                                      info.targetType,
+                                      info.offset,
+                                      info.name);
+      case OpaqueOpKind::AtomicNotify:
+        return builder.makeAtomicNotify(getVal(call->getArgOperand(0)),
+                                        getVal(call->getArgOperand(1)),
+                                        info.offset,
+                                        info.name);
+      case OpaqueOpKind::AtomicFence:
+        return builder.makeAtomicFence(info.order);
+      case OpaqueOpKind::Pause:
+        return builder.makePause();
+      case OpaqueOpKind::StructRMW:
+        return builder.makeStructRMW(info.atomicRMWOp,
+                                     info.fieldIdx,
+                                     getVal(call->getArgOperand(0)),
+                                     getVal(call->getArgOperand(1)),
+                                     info.order);
+      case OpaqueOpKind::StructCmpxchg:
+        return builder.makeStructCmpxchg(info.fieldIdx,
+                                         getVal(call->getArgOperand(0)),
+                                         getVal(call->getArgOperand(1)),
+                                         getVal(call->getArgOperand(2)),
+                                         info.order);
+      case OpaqueOpKind::StructWait:
+        return builder.makeStructWait(info.fieldIdx,
+                                      getVal(call->getArgOperand(0)),
+                                      getVal(call->getArgOperand(1)),
+                                      getVal(call->getArgOperand(2)),
+                                      getVal(call->getArgOperand(3)));
+      case OpaqueOpKind::WaitqueueNew:
+        return builder.makeWaitqueueNew();
+      case OpaqueOpKind::WaitqueueNotify:
+        return builder.makeWaitqueueNotify(getVal(call->getArgOperand(0)),
+                                           getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::Publish:
+        return builder.makePublish(getVal(call->getArgOperand(0)));
+      case OpaqueOpKind::ArrayRMW:
+        return builder.makeArrayRMW(info.atomicRMWOp,
+                                    getVal(call->getArgOperand(0)),
+                                    getVal(call->getArgOperand(1)),
+                                    getVal(call->getArgOperand(2)),
+                                    info.order);
+      case OpaqueOpKind::ArrayCmpxchg:
+        return builder.makeArrayCmpxchg(getVal(call->getArgOperand(0)),
+                                        getVal(call->getArgOperand(1)),
+                                        getVal(call->getArgOperand(2)),
+                                        getVal(call->getArgOperand(3)),
+                                        info.order);
+      case OpaqueOpKind::WideIntAddSub:
+        return builder.makeWideIntAddSub(info.wideIntAddSubOp,
+                                         getVal(call->getArgOperand(0)),
+                                         getVal(call->getArgOperand(1)),
+                                         getVal(call->getArgOperand(2)),
+                                         getVal(call->getArgOperand(3)));
+      case OpaqueOpKind::WideIntMul:
+        return builder.makeWideIntMul(info.wideIntMulOp,
+                                      getVal(call->getArgOperand(0)),
+                                      getVal(call->getArgOperand(1)));
     }
     WASM_UNREACHABLE("unexpected opaque op kind");
   }
@@ -2356,11 +2763,22 @@ struct Lifter {
         return builder.makeUnary(is64 ? CtzInt64 : CtzInt32, arg);
       }
       case llvm::Intrinsic::ctpop: {
+        if (call->getType()->isVectorTy()) {
+          return builder.makeUnary(PopcntVecI8x16, getVal(call->getArgOperand(0)));
+        }
         bool is64 = call->getType()->getIntegerBitWidth() > 32;
         return builder.makeUnary(
           is64 ? PopcntInt64 : PopcntInt32, getVal(call->getArgOperand(0)));
       }
       case llvm::Intrinsic::abs: {
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(call->getType())) {
+          unsigned ew = vt->getElementType()->getIntegerBitWidth();
+          UnaryOp op = ew == 8    ? AbsVecI8x16
+                       : ew == 16 ? AbsVecI16x8
+                       : ew == 32 ? AbsVecI32x4
+                                  : AbsVecI64x2;
+          return builder.makeUnary(op, getVal(call->getArgOperand(0)));
+        }
         unsigned width = call->getType()->getIntegerBitWidth();
         bool is64 = width > 32;
         Type wt = is64 ? Type::i64 : Type::i32;
@@ -2381,6 +2799,21 @@ struct Lifter {
       case llvm::Intrinsic::smax:
       case llvm::Intrinsic::umin:
       case llvm::Intrinsic::umax: {
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(call->getType())) {
+          unsigned ew = vt->getElementType()->getIntegerBitWidth();
+          BinaryOp op;
+          if (id == llvm::Intrinsic::smin) {
+            op = ew == 8 ? MinSVecI8x16 : (ew == 16 ? MinSVecI16x8 : MinSVecI32x4);
+          } else if (id == llvm::Intrinsic::smax) {
+            op = ew == 8 ? MaxSVecI8x16 : (ew == 16 ? MaxSVecI16x8 : MaxSVecI32x4);
+          } else if (id == llvm::Intrinsic::umin) {
+            op = ew == 8 ? MinUVecI8x16 : (ew == 16 ? MinUVecI16x8 : MinUVecI32x4);
+          } else {
+            op = ew == 8 ? MaxUVecI8x16 : (ew == 16 ? MaxUVecI16x8 : MaxUVecI32x4);
+          }
+          return builder.makeBinary(
+            op, getVal(call->getArgOperand(0)), getVal(call->getArgOperand(1)));
+        }
         unsigned width = call->getType()->getIntegerBitWidth();
         bool is64 = width > 32;
         Type wt = is64 ? Type::i64 : Type::i32;
@@ -2700,26 +3133,56 @@ struct Lifter {
           ov, satVal, builder.makeLocalGet(resLoc, wt));
       }
       case llvm::Intrinsic::fabs:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(call->getType())) {
+          return builder.makeUnary(
+            vt->getElementType()->isDoubleTy() ? AbsVecF64x2 : AbsVecF32x4,
+            getVal(call->getArgOperand(0)));
+        }
         return builder.makeUnary(
           call->getType()->isDoubleTy() ? AbsFloat64 : AbsFloat32,
           getVal(call->getArgOperand(0)));
       case llvm::Intrinsic::ceil:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(call->getType())) {
+          return builder.makeUnary(
+            vt->getElementType()->isDoubleTy() ? CeilVecF64x2 : CeilVecF32x4,
+            getVal(call->getArgOperand(0)));
+        }
         return builder.makeUnary(
           call->getType()->isDoubleTy() ? CeilFloat64 : CeilFloat32,
           getVal(call->getArgOperand(0)));
       case llvm::Intrinsic::floor:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(call->getType())) {
+          return builder.makeUnary(
+            vt->getElementType()->isDoubleTy() ? FloorVecF64x2 : FloorVecF32x4,
+            getVal(call->getArgOperand(0)));
+        }
         return builder.makeUnary(
           call->getType()->isDoubleTy() ? FloorFloat64 : FloorFloat32,
           getVal(call->getArgOperand(0)));
       case llvm::Intrinsic::trunc:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(call->getType())) {
+          return builder.makeUnary(
+            vt->getElementType()->isDoubleTy() ? TruncVecF64x2 : TruncVecF32x4,
+            getVal(call->getArgOperand(0)));
+        }
         return builder.makeUnary(
           call->getType()->isDoubleTy() ? TruncFloat64 : TruncFloat32,
           getVal(call->getArgOperand(0)));
       case llvm::Intrinsic::roundeven:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(call->getType())) {
+          return builder.makeUnary(
+            vt->getElementType()->isDoubleTy() ? NearestVecF64x2 : NearestVecF32x4,
+            getVal(call->getArgOperand(0)));
+        }
         return builder.makeUnary(
           call->getType()->isDoubleTy() ? NearestFloat64 : NearestFloat32,
           getVal(call->getArgOperand(0)));
       case llvm::Intrinsic::sqrt:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(call->getType())) {
+          return builder.makeUnary(
+            vt->getElementType()->isDoubleTy() ? SqrtVecF64x2 : SqrtVecF32x4,
+            getVal(call->getArgOperand(0)));
+        }
         return builder.makeUnary(
           call->getType()->isDoubleTy() ? SqrtFloat64 : SqrtFloat32,
           getVal(call->getArgOperand(0)));
@@ -2729,11 +3192,23 @@ struct Lifter {
           getVal(call->getArgOperand(0)),
           getVal(call->getArgOperand(1)));
       case llvm::Intrinsic::minimum:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(call->getType())) {
+          return builder.makeBinary(
+            vt->getElementType()->isDoubleTy() ? MinVecF64x2 : MinVecF32x4,
+            getVal(call->getArgOperand(0)),
+            getVal(call->getArgOperand(1)));
+        }
         return builder.makeBinary(
           call->getType()->isDoubleTy() ? MinFloat64 : MinFloat32,
           getVal(call->getArgOperand(0)),
           getVal(call->getArgOperand(1)));
       case llvm::Intrinsic::maximum:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(call->getType())) {
+          return builder.makeBinary(
+            vt->getElementType()->isDoubleTy() ? MaxVecF64x2 : MaxVecF32x4,
+            getVal(call->getArgOperand(0)),
+            getVal(call->getArgOperand(1)));
+        }
         return builder.makeBinary(
           call->getType()->isDoubleTy() ? MaxFloat64 : MaxFloat32,
           getVal(call->getArgOperand(0)),
@@ -2889,6 +3364,66 @@ struct Lifter {
       case llvm::Instruction::SDiv:
       case llvm::Instruction::URem:
       case llvm::Instruction::SRem: {
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType())) {
+          unsigned ew = vt->getElementType()->getIntegerBitWidth();
+          Expression* l = getVal(inst.getOperand(0));
+          Expression* r = getVal(inst.getOperand(1));
+          switch (inst.getOpcode()) {
+            case llvm::Instruction::And:
+              return builder.makeBinary(AndVec128, l, r);
+            case llvm::Instruction::Or:
+              return builder.makeBinary(OrVec128, l, r);
+            case llvm::Instruction::Xor:
+              return builder.makeBinary(XorVec128, l, r);
+            case llvm::Instruction::Add: {
+              BinaryOp op = ew == 8    ? AddVecI8x16
+                            : ew == 16 ? AddVecI16x8
+                            : ew == 32 ? AddVecI32x4
+                                       : AddVecI64x2;
+              return builder.makeBinary(op, l, r);
+            }
+            case llvm::Instruction::Sub: {
+              BinaryOp op = ew == 8    ? SubVecI8x16
+                            : ew == 16 ? SubVecI16x8
+                            : ew == 32 ? SubVecI32x4
+                                       : SubVecI64x2;
+              return builder.makeBinary(op, l, r);
+            }
+            case llvm::Instruction::Mul: {
+              BinaryOp op =
+                ew == 16 ? MulVecI16x8 : (ew == 32 ? MulVecI32x4 : MulVecI64x2);
+              return builder.makeBinary(op, l, r);
+            }
+            case llvm::Instruction::Shl:
+            case llvm::Instruction::LShr:
+            case llvm::Instruction::AShr: {
+              auto* c = llvm::cast<llvm::Constant>(inst.getOperand(1));
+              uint32_t amt = static_cast<uint32_t>(
+                llvm::cast<llvm::ConstantInt>(c->getSplatValue())->getZExtValue());
+              SIMDShiftOp op;
+              if (inst.getOpcode() == llvm::Instruction::Shl) {
+                op = ew == 8    ? ShlVecI8x16
+                     : ew == 16 ? ShlVecI16x8
+                     : ew == 32 ? ShlVecI32x4
+                                : ShlVecI64x2;
+              } else if (inst.getOpcode() == llvm::Instruction::LShr) {
+                op = ew == 8    ? ShrUVecI8x16
+                     : ew == 16 ? ShrUVecI16x8
+                     : ew == 32 ? ShrUVecI32x4
+                                : ShrUVecI64x2;
+              } else {
+                op = ew == 8    ? ShrSVecI8x16
+                     : ew == 16 ? ShrSVecI16x8
+                     : ew == 32 ? ShrSVecI32x4
+                                : ShrSVecI64x2;
+              }
+              return builder.makeSIMDShift(
+                op, l, builder.makeConst(Literal(amt)));
+            }
+            default:
+              WASM_UNREACHABLE("unexpected vector int binop");
+          }
+        }
         unsigned width = inst.getType()->getIntegerBitWidth();
         bool is64 = width > 32;
         Expression* l = getVal(inst.getOperand(0));
@@ -2940,29 +3475,124 @@ struct Lifter {
         }
       }
       case llvm::Instruction::FNeg:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType())) {
+          return builder.makeUnary(
+            vt->getElementType()->isDoubleTy() ? NegVecF64x2 : NegVecF32x4,
+            getVal(inst.getOperand(0)));
+        }
         return builder.makeUnary(
           inst.getType()->isDoubleTy() ? NegFloat64 : NegFloat32,
           getVal(inst.getOperand(0)));
       case llvm::Instruction::FAdd:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType())) {
+          return builder.makeBinary(
+            vt->getElementType()->isDoubleTy() ? AddVecF64x2 : AddVecF32x4,
+            getVal(inst.getOperand(0)),
+            getVal(inst.getOperand(1)));
+        }
         return builder.makeBinary(
           inst.getType()->isDoubleTy() ? AddFloat64 : AddFloat32,
           getVal(inst.getOperand(0)),
           getVal(inst.getOperand(1)));
       case llvm::Instruction::FSub:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType())) {
+          return builder.makeBinary(
+            vt->getElementType()->isDoubleTy() ? SubVecF64x2 : SubVecF32x4,
+            getVal(inst.getOperand(0)),
+            getVal(inst.getOperand(1)));
+        }
         return builder.makeBinary(
           inst.getType()->isDoubleTy() ? SubFloat64 : SubFloat32,
           getVal(inst.getOperand(0)),
           getVal(inst.getOperand(1)));
       case llvm::Instruction::FMul:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType())) {
+          return builder.makeBinary(
+            vt->getElementType()->isDoubleTy() ? MulVecF64x2 : MulVecF32x4,
+            getVal(inst.getOperand(0)),
+            getVal(inst.getOperand(1)));
+        }
         return builder.makeBinary(
           inst.getType()->isDoubleTy() ? MulFloat64 : MulFloat32,
           getVal(inst.getOperand(0)),
           getVal(inst.getOperand(1)));
       case llvm::Instruction::FDiv:
+        if (auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(inst.getType())) {
+          return builder.makeBinary(
+            vt->getElementType()->isDoubleTy() ? DivVecF64x2 : DivVecF32x4,
+            getVal(inst.getOperand(0)),
+            getVal(inst.getOperand(1)));
+        }
         return builder.makeBinary(
           inst.getType()->isDoubleTy() ? DivFloat64 : DivFloat32,
           getVal(inst.getOperand(0)),
           getVal(inst.getOperand(1)));
+      case llvm::Instruction::ExtractElement: {
+        auto* ee = llvm::cast<llvm::ExtractElementInst>(&inst);
+        auto* vt =
+          llvm::cast<llvm::FixedVectorType>(ee->getVectorOperand()->getType());
+        uint8_t idx = static_cast<uint8_t>(
+          llvm::cast<llvm::ConstantInt>(ee->getIndexOperand())->getZExtValue());
+        const llvm::Type* elem = vt->getElementType();
+        SIMDExtractOp op;
+        if (elem->isIntegerTy(8)) {
+          op = ExtractLaneUVecI8x16;
+        } else if (elem->isIntegerTy(16)) {
+          op = ExtractLaneUVecI16x8;
+        } else if (elem->isIntegerTy(32)) {
+          op = ExtractLaneVecI32x4;
+        } else if (elem->isIntegerTy(64)) {
+          op = ExtractLaneVecI64x2;
+        } else if (elem->isFloatTy()) {
+          op = ExtractLaneVecF32x4;
+        } else {
+          op = ExtractLaneVecF64x2;
+        }
+        return builder.makeSIMDExtract(op, getVal(ee->getVectorOperand()), idx);
+      }
+      case llvm::Instruction::InsertElement: {
+        auto* ie = llvm::cast<llvm::InsertElementInst>(&inst);
+        auto* vt = llvm::cast<llvm::FixedVectorType>(ie->getType());
+        uint8_t idx = static_cast<uint8_t>(
+          llvm::cast<llvm::ConstantInt>(ie->getOperand(2))->getZExtValue());
+        const llvm::Type* elem = vt->getElementType();
+        SIMDReplaceOp op;
+        if (elem->isIntegerTy(8)) {
+          op = ReplaceLaneVecI8x16;
+        } else if (elem->isIntegerTy(16)) {
+          op = ReplaceLaneVecI16x8;
+        } else if (elem->isIntegerTy(32)) {
+          op = ReplaceLaneVecI32x4;
+        } else if (elem->isIntegerTy(64)) {
+          op = ReplaceLaneVecI64x2;
+        } else if (elem->isFloatTy()) {
+          op = ReplaceLaneVecF32x4;
+        } else {
+          op = ReplaceLaneVecF64x2;
+        }
+        return builder.makeSIMDReplace(
+          op, getVal(ie->getOperand(0)), idx, getVal(ie->getOperand(1)));
+      }
+      case llvm::Instruction::ShuffleVector: {
+        auto* sv = llvm::cast<llvm::ShuffleVectorInst>(&inst);
+        auto* vt = llvm::cast<llvm::FixedVectorType>(sv->getType());
+        unsigned lanes = vt->getNumElements();
+        unsigned laneBytes = 16 / lanes;
+        std::array<uint8_t, 16> byteMask{};
+        auto mask = sv->getShuffleMask();
+        for (unsigned i = 0; i < lanes; ++i) {
+          int m = mask[i];
+          if (m < 0 || m >= static_cast<int>(2 * lanes)) {
+            m = 0;
+          }
+          for (unsigned b = 0; b < laneBytes; ++b) {
+            byteMask[i * laneBytes + b] =
+              static_cast<uint8_t>(m * laneBytes + b);
+          }
+        }
+        return builder.makeSIMDShuffle(
+          getVal(sv->getOperand(0)), getVal(sv->getOperand(1)), byteMask);
+      }
       case llvm::Instruction::Trunc: {
         unsigned srcW = inst.getOperand(0)->getType()->getIntegerBitWidth();
         unsigned dstW = inst.getType()->getIntegerBitWidth();
@@ -3035,7 +3665,8 @@ struct Lifter {
         auto* dstTy = inst.getType();
         Expression* v = getVal(inst.getOperand(0));
         if (srcTy == dstTy ||
-            (isSupportedLinearMemPtr(srcTy) && isSupportedLinearMemPtr(dstTy))) {
+            (isSupportedLinearMemPtr(srcTy) && isSupportedLinearMemPtr(dstTy)) ||
+            (isSupportedVec128Type(srcTy) && isSupportedVec128Type(dstTy))) {
           return v;
         }
         if (srcTy->isFloatTy() && dstTy->isIntegerTy(32)) {
@@ -3325,6 +3956,9 @@ struct Lifter {
     return llvm::isa<llvm::ConstantInt>(v) || llvm::isa<llvm::ConstantFP>(v) ||
            llvm::isa<llvm::GlobalVariable>(v) ||
            llvm::isa<llvm::ConstantPointerNull>(v) ||
+           llvm::isa<llvm::ConstantDataVector>(v) ||
+           llvm::isa<llvm::ConstantVector>(v) ||
+           llvm::isa<llvm::ConstantAggregateZero>(v) ||
            llvm::isa<llvm::ConstantExpr>(v);
   }
 
