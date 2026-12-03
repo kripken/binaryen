@@ -17,3 +17,6 @@ set(wasm_SOURCES
   ${wasm_HEADERS}
 )
 target_sources(binaryen PRIVATE ${wasm_SOURCES})
+if(BUILD_LLVM_DWARF AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+  set_source_files_properties(wasm-debug.cpp PROPERTIES COMPILE_OPTIONS "-fvisibility-inlines-hidden")
+endif()

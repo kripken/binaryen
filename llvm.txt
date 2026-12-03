@@ -1,0 +1,848 @@
+# Plan: Binaryen `--llvm` Optimization Pass (LLVM 22)
+
+## 1. Overview & Motivation
+
+Binaryen's optimizer has many strong WebAssembly-specific and whole-module passes
+(inlining, DAE, GUFA, GC type optimizations, StackIR, local coalescing, etc.),
+but LLVM's middle-end contains decades of deep intraprocedural analyses and
+transformations that Binaryen does not have:
+
+- **Loop optimizations**: Scalar Evolution (SCEV), Induction Variable
+  Simplification (`IndVarSimplify`), Loop Deletion (folding closed-form loops
+  into O(1) formulas), Loop Rotation, Loop Unswitching, Loop Unrolling,
+  Loop Idiom Recognition (turning byte loops into `memory.copy`/`memory.fill` or
+  `ctpop`/`cttz`), and LICM powered by MemorySSA + AliasAnalysis.
+- **Value & CFG optimizations**: GVN + NewGVN with MemorySSA/TBAA,
+  Correlated Value Propagation (CVP), Constraint Elimination (range and
+  relational reasoning across branches), Jump Threading, SCCP, Aggressive
+  InstCombine, Reassociate, Bit-Tracking DCE (BDCE), DSE, MemCpyOpt, and
+  SimplifyCFG (if-conversion, branch folding, switch simplification).
+- **Vectorization (later phase)**: SLP and Loop Vectorization when Wasm SIMD is
+  enabled.
+
+This plan describes a new in-process Binaryen pass (`--llvm`) that:
+1. Converts Binaryen IR directly to LLVM 22 IR (no `Flatten`, no external
+   processes, no `wasm2c`).
+2. Runs a Wasm-tuned LLVM 22 middle-end optimization pipeline.
+3. Converts the optimized LLVM IR directly back to Binaryen IR using Binaryen's
+   `CFG::Relooper` (`src/cfg/Relooper.h`).
+4. Runs a lightweight Binaryen cleanup sequence (`simplify-locals`,
+   `coalesce-locals`, `remove-unused-brs`, `merge-blocks`, etc.) and validates /
+   checks profitability.
+
+### Why Start From Scratch (vs. `myself/llvm` and vs. LLVM Wasm CodeGen)
+
+- **Why not `myself/llvm`**: The 2021 experiment on `myself/llvm` shelled out to
+  `emcc` (`wasm2c` -> C -> `emcc` -> `.wasm`). That pulled in C runtime/libc
+  data segments, broke tables/imports/multi-memory, could not represent Wasm GC
+  or modern features, and could only operate on whole modules via temporary
+  files.
+- **Why direct LLVM IR -> Binaryen IR instead of LLVM's Wasm CodeGen backend**:
+  LLVM's Wasm CodeGen emits object files with C/ABI linking conventions and does
+  not natively support Wasm GC types (`struct`, `array`, `i31`, typed funcrefs,
+  descriptors, rec groups), strings, or arbitrary Binaryen module layouts.
+  Converting LLVM IR back to Binaryen IR via `Relooper` lets us preserve all
+  Wasm types/features seamlessly and replace individual functions in-place. We
+  still instantiate LLVM's `WebAssemblyTargetMachine` to give middle-end passes
+  accurate WebAssembly `TargetTransformInfo` (TTI) cost modeling.
+
+---
+
+## 2. Granularity: Function-at-a-Time vs. Basic-Block-at-a-Time
+
+| Granularity | Pros | Cons |
+|---|---|---|
+| **Basic-block (`LinearExecutionWalker`)** | No CFG/PHI/Relooper needed; trivially skips `try`/`try_table` by breaking the trace. | Misses LLVM's biggest advantages over Binaryen (all loop passes, GVN across branches, JumpThreading, CVP, ConstraintElimination, SimplifyCFG). Requires delicate AST splicing into arbitrary nested Binaryen expressions. |
+| **Function-at-a-time (Recommended)** | Captures all intraprocedural LLVM superpowers (loops, GVN, CFG, MemorySSA). Natural `isFunctionParallel()` parallelism (one `LLVMContext` per worker thread). Clean per-function skip, bailout, and profitability guard. Uses Binaryen's `GlobalEffects` for call attributes without lowering the whole module. | Needs CFG lowering + `Relooper` + PHI deconstruction. |
+| **Module-at-a-time (Future)** | Adds LLVM IPO (IPSCCP, LLVM inlining, ArgumentPromotion). | No function-level parallelism, high memory use, overlaps with Binaryen's whole-module passes (`Inlining`, `DAE`, `GUFA`). |
+
+**Recommendation**: Target **function-at-a-time** directly rather than building
+throwaway `LinearExecutionWalker` splicing machinery. As detailed in Section 5,
+delegating SSA construction to LLVM's `alloca` + `mem2reg` (`PromotePass`) makes
+function-level Binaryen -> LLVM lowering simple enough that the jump from
+straight-line blocks to full function CFGs is only ~150 lines of structured
+control-flow code.
+
+We still phase implementation cleanly:
+- Milestone 1 brings up the build, bridge, and straight-line/scalar functions
+  end-to-end.
+- Milestone 2 immediately adds full function CFG + `Relooper` + PHIs.
+- Optionally, as a future TODO for functions containing `try`/`try_table` or
+  continuations, we can consider optimizing non-EH subregions or basic blocks
+  rather than skipping the entire function.
+
+---
+
+## 3. Build System & LLVM 22 Integration
+
+### Verified System Environment
+- LLVM **22.1.8** installed at `/usr/lib/llvm-22` (`/usr/include/llvm-22`,
+  `/usr/lib/llvm-22/lib/cmake/llvm`, `llvm-config-22`).
+- `LLVM_LINK_LLVM_DYLIB=ON` (`libLLVM-22.so`), `LLVM_ENABLE_RTTI=ON`,
+  `LLVM_ENABLE_EH=OFF`, `WebAssembly` target enabled.
+
+### Why LLVM C++ API (vs. LLVM C API)
+
+We use the **LLVM C++ headers** isolated inside `src/passes/llvm/` behind an
+LLVM-header-free `LLVMBridge.h`, rather than `llvm-c/`:
+
+- **Lifting IR back to Binaryen**: Half of this pass inspects and analyzes
+  optimized LLVM IR (`LLVMToBinaryen`), where the C API has real gaps:
+  - No `APInt` word extraction for `> 64`-bit integer constants (`i128`).
+  - Lossy float extraction (`LLVMConstRealGetDouble` loses exact `f32` / NaN
+    payload bit representations, whereas C++ provides
+    `ConstantFP::getValueAPF().bitcastToAPInt()`).
+  - No structured constructors for `MemoryEffects` or `CaptureInfo` (requiring
+    fragile manual bit-encoding of LLVM 22's internal enum values anyway).
+  - Missing C++ IR/analysis utilities (`GEPOperator::accumulateConstantOffset`,
+    `ReversePostOrderTraversal`, `isSafeToSpeculativelyExecute`, `PatternMatch`,
+    `ConstantDataSequential`, typed `dyn_cast<>`).
+- **Pipeline control & performance**: `LLVMRunPassesOnFunction` does not expose
+  `TargetLibraryInfoImpl::disableAllFunctions()`, does not return
+  `PreservedAnalyses`, and reconstructs `PassBuilder` and analysis managers from
+  scratch on every function. The C++ API lets each worker thread build one
+  reusable `FunctionPassManager` + `FunctionAnalysisManager` and configure TLI
+  cleanly.
+- **Link-time isolation is needed either way**: `libLLVM-22.so` is not built
+  with `DT_SYMBOLIC`, so hiding `llvm_dwarf`'s vendored `llvm::*` symbols in
+  `libbinaryen.so` is still necessary even with the C API. Isolating LLVM C++
+  headers into the `binaryen_llvm` target already avoids header collisions,
+  `-Werror` friction, and RTTI issues across the rest of Binaryen.
+
+### Critical Build Hazard: Collision with `third_party/llvm-project`
+
+Binaryen already vendors an older subset of LLVM (`third_party/llvm-project`,
+built as the `llvm_dwarf` `OBJECT` library) and currently:
+1. Adds `include_directories(SYSTEM third_party/llvm-project/include)` globally
+   in `CMakeLists.txt` when `BUILD_LLVM_DWARF=ON`.
+2. Links `llvm_dwarf` (defining `llvm::SmallVectorBase`, `llvm::raw_ostream`,
+   `llvm::Error`, `llvm::StringMapImpl`, etc. in `namespace llvm`) directly into
+   `libbinaryen.so` with `-Bsymbolic` on Linux.
+3. Compiles with `-fno-rtti`, `-std=c++20`, and `-Werror`.
+
+Linking `libLLVM-22.so` into the same target alongside `llvm_dwarf` will cause
+header conflicts and ODR/ABI crashes at runtime (calls into `llvm::*` binding to
+the wrong version under `-Bsymbolic` or dynamic interposition).
+
+### Clean CMake Isolation Plan
+
+1. Add a CMake option (default `OFF` so CI, Emscripten, and standard builds are
+   unaffected):
+   ```cmake
+   option(BUILD_LLVM_OPT "Enable LLVM 22 optimization pass" OFF)
+   ```
+   When enabled, locate LLVM 22 via:
+   ```cmake
+   find_package(LLVM 22 REQUIRED CONFIG
+     PATHS /usr/lib/llvm-22/lib/cmake/llvm)
+   ```
+2. **Isolate vendored `third_party/llvm-project`**:
+   - Change `llvm_dwarf` in `third_party/llvm-project/CMakeLists.txt` from
+     `OBJECT` to `STATIC`, compile it with `-fvisibility=hidden`, and link it
+     into `binaryen` with `-Wl,--exclude-libs,libllvm_dwarf.a` so `libbinaryen`
+     never exports vendored `llvm::*` symbols.
+   - Replace the global `include_directories(SYSTEM third_party/llvm-project/include)`
+     with targeted `target_include_directories` / `set_source_files_properties`
+     only on `llvm_dwarf`, `src/wasm/wasm-debug.cpp`, and
+     `src/support/suffix_tree*.cpp`.
+3. **Create an isolated `binaryen_llvm` library target** (`src/passes/llvm/`):
+   - Has `/usr/lib/llvm-22/include` as `SYSTEM` includes (suppressing warnings
+     under `-Werror`) and does **not** have `third_party/llvm-project/include`.
+   - Links `LLVM` (`-lLLVM-22`).
+   - Exposes a tiny LLVM-header-free C++ bridge (`src/passes/llvm/LLVMBridge.h`)
+     taking Binaryen `Module*`, `Function*`, and `PassOptions`.
+   - **RTTI boundary**: Debian's LLVM 22 is built with `LLVM_ENABLE_RTTI=ON`
+     while Binaryen uses `-fno-rtti`. We avoid subclassing polymorphic LLVM
+     classes (using `PassBuilder` + pipeline strings directly), or if needed
+     compile the isolated LLVM-only `.cpp` files with `-frtti` (keeping
+     Binaryen-facing headers free of cross-RTTI inheritance).
+4. **Lit test gating**:
+   - Export `BUILD_LLVM_OPT` into `test/lit/lit.site.cfg.py.in` and add
+     `config.available_features.add('llvm-opt')` when enabled, so tests in
+     `test/lit/passes/llvm-*.wast` use `;; REQUIRES: llvm-opt`.
+
+---
+
+## 4. Proposed Code Layout & Pass Interface
+
+```
+src/passes/LLVMOpt.cpp              # Binaryen Pass wrapper, pre-scan, cleanup, profitability gate
+src/passes/llvm/
+  CMakeLists.txt                    # Isolated binaryen_llvm target (LLVM 22 headers/libs only)
+  LLVMBridge.h                      # Pure Binaryen header (no llvm/* includes)
+  LLVMBridge.cpp                    # Per-function driver: Lower -> Optimize -> Lift
+  TypeMapping.h / .cpp              # Wasm Type <-> LLVM Type, DataLayout, TBAA metadata builder
+  OpaqueOps.h / .cpp                # Opaque call registry & side-table (GC, tables, calls, etc.)
+  BinaryenToLLVM.cpp                # Recursive AST -> LLVM IR + entry allocas
+  LLVMOptimizer.cpp                 # LLVM 22 PassBuilder / WebAssemblyTargetMachine pipeline
+  LLVMToBinaryen.cpp                # Type recovery, legalization, mini-stackify, Relooper lowering
+```
+
+- Registered as `"llvm"` in `src/passes/pass.cpp` and `src/passes/passes.h`
+  (when `BUILD_LLVM_OPT` is OFF, either omit or register a pass that emits a
+  clear `Fatal()` explaining Binaryen was built without `-DBUILD_LLVM_OPT=ON`).
+- `isFunctionParallel() override { return true; }` — each worker thread creates
+  its own `llvm::LLVMContext` and `llvm::Module` (100% thread-safe in LLVM).
+- `invalidatesDWARF() override { return true; }` (DWARF preservation is a future
+  TODO).
+- Useful `--pass-arg` knobs for development, testing, and tuning:
+  - `llvm-opt-level=O1|O2|O3|Os|Oz` (overrides mapping from `PassOptions`)
+  - `llvm-passes=<pipeline>` (custom LLVM 22 New PM pipeline string for testing)
+  - `llvm-dump-ir` (dumps LLVM IR before and after optimization to stderr)
+  - `llvm-no-cleanup` (skips post-Relooper Binaryen cleanup for debugging)
+  - `llvm-size-guard` (rejects LLVM output if Binaryen `Measurer` cost increases)
+  - `llvm-vectorize` (opt-in flag for testing SLP/Loop vectorization in Phase 4)
+
+---
+
+## 5. Binaryen IR -> LLVM IR Lowering & SSA Construction
+
+### Why Not `src/dataflow`?
+`DataFlow::Graph` (`src/dataflow/graph.h`) is unsuitable because it:
+1. Requires `Flatten` first (`Flat::verifyFlatness`).
+2. Only models `i32`/`i64` integers (no floats, SIMD, references, or tuples).
+3. Deliberately avoids loop PHIs (replacing loop-carried locals with unknown
+   `Var` nodes for Souper trace extraction).
+4. Does not maintain a full executable CFG of side-effecting instructions.
+
+### SSA Construction via Entry `alloca` + LLVM `PromotePass` (`mem2reg`)
+
+Instead of writing a custom SSA builder or running `Flatten`, we use the same
+pattern as Clang/Rustc:
+
+1. **Entry block local allocation**:
+   - Create `entry` BB and `body` BB (`entry` ends with `br label %body`).
+   - For every Wasm local `i` (`0 .. func->getNumLocals() - 1`):
+     - If `type` is a single type: create one `alloca` in `entry`.
+     - If `type` is a `Tuple`: create one scalar `alloca` per tuple element
+       (ensures `PromotePass` alone promotes every local without needing SROA).
+     - Parameters: `store` the corresponding LLVM `Argument` into the `alloca`.
+     - Non-param defaultable locals (`i32`, `i64`, `f32`, `f64`, `v128`,
+       nullable ref): `store` zero / `null`.
+     - Non-param non-nullable ref locals: leave uninitialized (Wasm validation
+       guarantees write-before-read).
+2. **Direct recursive descent over arbitrary Binaryen IR** (`emit(Expression*) -> llvm::Value*`):
+   - Returns `nullptr` to indicate the current basic block was unconditionally
+     terminated (diverged / unreachable).
+   - **Strict left-to-right Wasm operand evaluation order** (verified against
+     `PostWalker::scan` in `wasm-traversal.h`):
+     - `Select`: evaluate `ifTrue`, then `ifFalse`, then `condition`.
+     - `Break` / `Switch`: evaluate `value` (if any), then `condition`.
+     - `Store`: evaluate `ptr`, then `value`.
+     - `CallIndirect` / `CallRef`: evaluate `operands...`, then `target`.
+     - `StructSet`: evaluate `ref`, then `value`; `ArraySet`: `ref`, `index`, `value`.
+     - `BrOn`: evaluate `ref`, then `desc` (if any).
+     - If any child evaluates to `nullptr` (diverged), stop emitting the parent
+       immediately and propagate `nullptr` upward (earlier sibling side effects
+       have already been emitted!).
+   - `LocalGet`: `CreateLoad` from `localAllocas[index]`.
+   - `LocalSet` / `LocalTee`: `val = emit(value); CreateStore(val, localAllocas[index]); return isTee ? val : nullptr;`.
+   - **Structured control flow**:
+     - Maintain a label stack: `Name -> LabelTarget { BasicBlock* destBB; PHINode* valuePhi; bool isLoop; Type resultType; }`.
+     - `Block`:
+       - If named, create `afterBB` (plus `PHINode` if `block->type.isConcrete()`).
+       - Emit `block->list` sequentially, stopping early if any element diverges.
+       - If normal fallthrough reaches end of list, add fallthrough value to
+         `afterBB`'s PHI and branch to `afterBB`.
+       - Move insertion point to `afterBB` (if `afterBB` has 0 predecessors,
+         erase it and return `nullptr`).
+     - `If`:
+       - Emit `condition`; `icmp ne cond, 0`; branch to `thenBB` / `elseBB` (or
+         `afterBB` if no `ifFalse`).
+       - Emit arms, adding non-diverging results to `afterBB`'s `PHINode`.
+     - `Loop`:
+       - Branch from current BB to `loopHeaderBB`; push `{loopHeaderBB, nullptr, true, none}`
+         (Binaryen `Loop` never takes branch values).
+       - Emit `loop->body`; normal fallthrough produces the loop's result value.
+     - `Break` (`br` / `br_if`):
+       - Emit `value` (if any), then `condition` (if any).
+       - If unconditional: attach `value` to target's PHI (if target is a
+         value-producing `Block`), emit `br targetBB`, return `nullptr`.
+       - If conditional: emit `icmp ne cond, 0`, attach `value` to target's PHI
+         from current BB, branch to `targetBB` vs `fallthroughBB`, move to
+         `fallthroughBB`, return `value`.
+     - `Switch` (`br_table`):
+       - Emit `value` (if any), then `condition` (`i32`).
+       - Emit `SwitchInst` mapping `0 .. targets.size()-1` + `default_`.
+       - For each *unique* destination BB, add `(value, currBB)` once to its PHI.
+         Return `nullptr`.
+     - `BrOn`:
+       - `br_on_null` / `br_on_non_null`: emit `icmp eq %ref, null` + `condbr`
+         natively in LLVM IR! (Lets LLVM fold/thread null checks using `nonnull`!)
+       - `br_on_cast` / `br_on_cast_fail` / `br_on_cast_desc_eq*`: emit opaque
+         `@__byn.ref.test` + `condbr`, and refine the taken/fallthrough value
+         via an opaque `@__byn.ref.cast_unchecked` (tagged as known-succeeding)
+         so type recovery knows the narrowed type on the branch.
+     - `Return`: emit `value` (if any), emit `ret`, return `nullptr`.
+     - `Unreachable`: emit `call @__byn.trap(); unreachable` in non-TNH mode
+       (or bare `unreachable` in TNH mode; see Section 6), return `nullptr`.
+3. **Run `llvm::PromotePass()` (`mem2reg`) immediately**:
+   - Because we never take the address of any local `alloca`, `mem2reg` is
+     guaranteed to promote 100% of them to minimal pruned SSA form with PHIs.
+   - Run `llvm::verifyFunction(*F)` in assertion builds.
+
+### Type Mapping & DataLayout
+
+Target DataLayout (example for `wasm32` with 1 linear memory):
+```
+e-m:e-p:32:32-p1:32:32-p10:64:64-p11:64:64-p12:64:64-p13:64:64-p14:64:64-p20:64:64-p21:64:64-p22:64:64-p23:64:64-p24:64:64-ni:10:11:12:13:14:20:21:22:23:24-i64:64-n32:64-S128
+```
+(For a `memory64` memory `m`, its pointer spec is `p<1+m>:64:64`.)
+
+| Binaryen `Type` | LLVM `Type` | Notes |
+|---|---|---|
+| `i32` / `i64` / `f32` / `f64` | `i32` / `i64` / `float` / `double` | Direct 1:1 |
+| `v128` | `<16 x i8>` | Canonical carrier; zero-cost `bitcast` per lane op |
+| `none` | `void` | |
+| `Tuple(T0, T1, ...)` | `{ LLVM(T0), LLVM(T1), ... }` | `TupleMake` = `insertvalue`, `TupleExtract` = `extractvalue`; locals scalarized |
+| **Linear memory `m` pointer** | `ptr addrspace(1 + m)` | Distinct address space per Wasm memory (supports multi-memory up to e.g. 8 memories; fallback to opaque calls if >8) |
+| **Wasm globals** | `GlobalVariable` in `addrspace(9)` | `constant` attribute for immutable globals; per-global `!tbaa` |
+| **Wasm GC / Ref types** | **Non-integral pointers (`ni:...`)**: `addrspace(10)` (`any`), `11` (`func`), `12` (`extern`), `13` (`exn`), `14` (`cont`), `20..24` (shared variants) | One address space per disjoint Wasm reference hierarchy! |
+
+#### Why Non-Integral Address Spaces Per Reference Hierarchy Work So Well
+(Empirically verified on LLVM 22.1.8 via `opt-22`!)
+1. `ni:10:...` forbids `ptrtoint`/`inttoptr` so LLVM will never invent integer
+   arithmetic or bitcasts on GC references.
+2. Works natively with `alloca` + `mem2reg`, `phi`, `select`, `nonnull`,
+   `noalias`, and `captures(none)`.
+3. Subtyping works without explicit upcasts inside LLVM (all subtypes in the
+   `any` hierarchy share `ptr addrspace(10)`), and exact Binaryen `Type`s are
+   recovered cleanly via a fixed-point `LUBFinder` pass on lowering back.
+4. `ref.null` -> `ptr addrspace(H) null`, `ref.is_null` -> `icmp eq %r, null`,
+   and `ref.eq` -> `icmp eq %a, %b`. Combined with `nonnull` on `struct.new`,
+   `array.new`, `ref.func`, and non-nullable params/fields, LLVM automatically
+   eliminates redundant null checks, folds `ref.eq(x, x) -> 1`, and propagates
+   equalities across dominators!
+
+---
+
+## 6. Wasm vs. LLVM Semantic Differences (Soundness Checklist)
+
+Every subtle UB / poison / trap divergence between WebAssembly and LLVM IR must
+be handled explicitly:
+
+1. **Integer division & remainder (`div_s`, `div_u`, `rem_s`, `rem_u`)**:
+   - Wasm traps on divisor `== 0`, traps on `INT_MIN / -1`, and defines
+     **`INT_MIN % -1 == 0`** (does NOT trap!).
+   - LLVM `sdiv`/`udiv`/`srem`/`urem` have immediate UB on `0` and on both
+     `INT_MIN / -1` AND `INT_MIN % -1`.
+   - **Under `trapsNeverHappen` (TNH)**:
+     - `div_u`, `rem_u`, `div_s` -> direct LLVM `udiv`, `urem`, `sdiv`.
+     - `rem_s` -> **`srem(lhs, select(rhs == -1, 1, rhs))`**! (Still handles
+       `INT_MIN % -1 == 0` soundly, and folds away immediately when `rhs` is a
+       constant != -1.)
+   - **Default (exact trap semantics)**:
+     - Emit explicit trap guards before `udiv`/`urem`/`sdiv`/`srem`:
+       - `div_u` / `rem_u`: `if (rhs == 0) call @__byn.trap();` (marked
+         `noreturn`, NOT `unreachable`, or explicit trap intrinsic so LLVM
+         doesn't treat the trap branch as UB!).
+       - `div_s`: `if (rhs == 0 || (lhs == INT_MIN && rhs == -1)) call @__byn.trap();`
+       - `rem_s`: `if (rhs == 0) call @__byn.trap();` + `select(rhs == -1, 1, rhs)`.
+     - **Important**: Use a `noreturn` opaque `@__byn.trap()` + `unreachable`
+       (NOT bare `unreachable`!), because bare `unreachable` tells LLVM the
+       branch is UB and lets LLVM delete the branch and assume `rhs != 0`
+       backwards! Calling `@__byn.trap()` (an unknown side-effecting `noreturn`
+       function) preserves the exact trap while still allowing LLVM to eliminate
+       the guard whenever it proves `rhs != 0` (e.g. inside a loop or after a
+       check), AND allows lowering back to pattern-match adjacent trap-guards
+       back into bare Wasm `div`/`rem` without extra branches!
+     - Note: Bare Wasm `Unreachable` instruction ALSO lowers to
+       `call @__byn.trap(); unreachable` in non-TNH mode (and bare `unreachable`
+       in TNH mode, where traps are assumed never reached!).
+
+2. **Integer shifts & rotates (`shl`, `shr_s`, `shr_u`, `rotl`, `rotr`)**:
+   - Wasm masks shift amounts modulo bitwidth; LLVM produces `poison` if
+     `amt >= width`.
+   - Always emit `shl(x, and(amt, 31))` for `i32` and `and(amt, 63)` for `i64`.
+     LLVM folds the `and` away for constants/known-masked counts; on lowering back
+     we strip redundant top-level `and(..., 31/63)` on shift counts.
+   - `rotl`/`rotr` -> `@llvm.fshl` / `@llvm.fshr` (LLVM defines these modulo
+     bitwidth — never poison!).
+
+3. **Bit counting (`clz`, `ctz`, `popcnt`)**:
+   - `clz` -> `@llvm.ctlz(x, i1 false)`, `ctz` -> `@llvm.cttz(x, i1 false)`
+     (`is_zero_poison = false`), `popcnt` -> `@llvm.ctpop(x)`.
+   - On lowering back, both `is_zero_poison = true` and `false` lower safely to
+     Wasm `clz`/`ctz`.
+
+4. **Floating-point semantics**:
+   - `min` / `max` -> `@llvm.minimum` / `@llvm.maximum` (NaN-propagating and
+     `-0.0 < +0.0`, NOT `minnum`/`maxnum`).
+   - `nearest` -> `@llvm.roundeven` (ties-to-even, NOT `llvm.round` or `rint`).
+   - `ceil`, `floor`, `trunc`, `sqrt`, `abs`, `copysign`, `neg` -> direct LLVM
+     intrinsics / `fneg` (`llvm.sqrt` returns NaN on negative inputs, no UB).
+   - Saturating float-to-int (`trunc_sat_*`) -> `@llvm.fptosi.sat` /
+     `@llvm.fptoui.sat`.
+   - Trapping float-to-int (`trunc_*`):
+     - TNH mode: `fptosi` / `fptoui`.
+     - Non-TNH mode: `@llvm.wasm.trunc.signed` / `@llvm.wasm.trunc.unsigned` (or
+       `@__byn.trunc_*` opaque call without `willreturn` so traps are preserved).
+   - If `PassOptions::fastMath` is set, attach `FastMathFlags::getFast()`.
+
+5. **Infinite loops (`mustprogress`)**:
+   - Wasm infinite loops are well-defined; LLVM with `mustprogress` deletes
+     side-effect-free infinite loops.
+   - **Never** attach `mustprogress` or `llvm.loop.mustprogress` to generated
+     functions/loops. (Verified empirically on LLVM 22.1.8: infinite loops are
+     preserved while still enabling loop unswitching and optimization.)
+
+6. **Linear memory alignment, address 0, wraparound, and bounds traps**:
+   - **Alignment**: Wasm `load`/`store` `align` is a hint (misaligned accesses
+     are legal), whereas LLVM `align N` is UB if misaligned. Always emit
+     **`align 1`** on LLVM loads/stores! (Restore/infer alignment hints on
+     lowering back or via Binaryen's alignment info.)
+   - **Address 0**: Valid in Wasm linear memory. Always add
+     `Attribute::NullPointerIsValid` on the LLVM function (unless
+     `PassOptions::lowMemoryUnused` is set).
+   - **Exact-trap mode (non-TNH) + 32-bit `base + offset` non-wrapping**:
+     - For `memory32`: `ea = uint64(base) + uint64(offset)` traps on wraparound
+       or OOB (`ea + size > mem.size`).
+     - Before each `load`/`store` in non-TNH mode, emit:
+       `call void @__byn.check_mem.<m>(i32 %base, i32 %offset, i32 %size)`
+       with attributes `nounwind nosync memory(inaccessiblemem: read)` (NO
+       `willreturn`, NO `speculatable`!).
+       - Because it lacks `willreturn`, LLVM cannot DCE it (preserving traps
+         even if the load/store is dead) and cannot reorder visible side effects
+         across it.
+       - Because it only reads `inaccessiblemem` (written only by `memory.grow`
+         and unknown calls), it does **not** alias linear memory (`ArgMem`/`Other`),
+         so LLVM GVN/EarlyCSE can still forward loads/stores across it AND CSE
+         duplicate `@__byn.check_mem` calls!
+       - Once `@__byn.check_mem` passes, `base + offset` cannot wrap 32 bits, so
+         the subsequent `gep nuw i8, ptr addrspace(1+m) @__byn_mem_<m>, i32 (base + offset)`
+         stays pure 32-bit (avoiding undesirable 64-bit induction variable
+         widening on `wasm32`)!
+       - On lowering back: if `@__byn.check_mem` is paired with a surviving
+         `load`/`store` at the same address, drop it (Wasm's `load`/`store` does
+         the bounds check natively); if orphaned (e.g. a dead load was removed),
+         lower it to `(drop (i32.load8_u offset=(offset+size-1) (base)))` (with
+         overflow check if `offset + size - 1` overflows `u32`).
+     - In **TNH mode**: omit `@__byn.check_mem`, emit `gep nuw` + direct
+       `load`/`store` (`align 1`).
+   - **`memory.copy`**: Lower to `@llvm.memmove` (NOT `@llvm.memcpy`, because
+     Wasm `memory.copy` permits overlapping regions!).
+   - **`memory.fill`**: Lower to `@llvm.memset`.
+   - **Shared linear memory / Atomics**:
+     - Phase 1-3: lower atomic instructions (`AtomicRMW`, `AtomicCmpxchg`,
+       `AtomicWait`, `AtomicNotify`, `AtomicFence`, atomic `Load`/`Store`) via
+       conservative opaque calls (no `nosync`, full memory effects) for instant
+       soundness; non-atomic accesses on shared memory use `unordered` atomic
+       loads/stores (or opaque calls initially) so LLVM never invents racy
+       speculative stores.
+     - Phase 4: lower atomic loads/stores/RMW/cmpxchg/fence natively to LLVM
+       `load atomic`, `store atomic`, `atomicrmw`, `cmpxchg`, `fence` (preserving
+       Wasm's misalignment trap check in non-TNH mode).
+
+7. **`freeze`, `undef`, `poison` on lowering back**:
+   - `freeze %x` -> no-op (`%x`), since Wasm values have no poison.
+   - `undef` / `poison` of defaultable type -> zero / null constant.
+   - `undef` / `poison` of non-nullable ref type:
+     - In `select(c, x, poison)` -> emit `x`.
+     - In `PHINode` incoming edge -> skip copy on that edge (and rely on
+       `TypeUpdating::handleNonDefaultableLocals` if needed).
+
+---
+
+## 7. Opaque Operations, GC, Globals, Calls & Alias Analysis
+
+### Opaque Operation Registry (`OpaqueOps`)
+Any Wasm instruction without a direct LLVM equivalent is lowered to a call to a
+declared `llvm::Function*` (`@__byn.<kind>.<id>`) tracked in a per-function
+side-table `DenseMap<llvm::Function*, OpaqueOpInfo>` storing exact Binaryen
+metadata (`HeapType`, field index, signedness, table/memory/function name,
+`MemoryOrder`, etc.).
+
+- Declarations are deduplicated by `(OpKind, metadata, LLVM signature)` so LLVM
+  GVN/CSE can match identical operations.
+- Conservative baseline attributes go on the declaration; sharper attributes
+  (`willreturn`, `speculatable`, `nonnull`) are attached per **call site** so a
+  non-nullable call and a nullable call of the same field share the same callee
+  declaration and can still be CSE'd!
+
+### Empirically Verified LLVM 22 Memory & TBAA Partitioning
+
+We verified via `opt-22` that LLVM 22 respects `!tbaa` metadata directly on
+`call` instructions with `memory(argmem: read/write)`, enabling full CSE/GVN/LICM
+across disjoint Wasm storage domains without ever risking LLVM inventing byte
+layouts for GC objects:
+
+- **TBAA Root**: `!wasm_tbaa_root`
+  - **Linear memories**: `!linear_mem_<name>` (disjoint per memory!)
+  - **Wasm globals**: `!global_<name>` (disjoint per global!)
+  - **Wasm tables**: `!table_<name>` (disjoint per table!)
+  - **GC struct fields**: Tree structured by Wasm GC subtyping! For each
+    `Struct` heap type `S` and field index `f`, `!gc_struct_<S>_f<f>` has parent
+    `!gc_struct_<Super(S)>_f<f>` (or `!wasm_tbaa_root` if root struct).
+    - Result: `S.f0` and `S.f1` are `NoAlias`; `UnrelatedStruct.f0` and `S.f0`
+      are `NoAlias`; `Sub.f0` and `S.f0` properly `MayAlias`; all GC fields and
+      linear memory are `NoAlias`!
+  - **GC arrays**: Tree structured by Wasm GC array subtyping (`!gc_array_<A>`).
+
+### Attribute Matrix for Opaque Calls
+
+| Wasm Op Category | Memory / Call Attributes | Notes |
+|---|---|---|
+| `struct.new`, `array.new`, `array.new_fixed` | `noalias nonnull nounwind nosync willreturn memory(inaccessiblemem: readwrite)` | **NEVER** `memory(none)` or `readonly` — would illegally CSE two allocations and break `ref.eq` identity / mutation! (`array.new_data`/`elem` omit `willreturn` in non-TNH as they can trap OOB.) |
+| `struct.get` / `array.get` (**immutable** field/elem) | `nounwind nosync memory(none)` (+ `willreturn speculatable` if non-null ref / in-bounds or TNH) | Freely CSE'd, GVN'd, and hoisted across all writes & calls! |
+| `struct.get` / `array.get` (**mutable**, unshared) | `nounwind nosync memory(argmem: read)` + `readonly captures(none)` on ref + `!tbaa` (+ `willreturn` if non-trapping) | Verified in LLVM 22: CSE'd across linear memory stores, across writes to *different* fields of the *same* struct, and across writes to `noalias` freshly-allocated structs! Without `willreturn`, GVN still CSEs dominated duplicates while DCE preserves trapping calls! |
+| `struct.set` / `array.set` (unshared) | `nounwind nosync memory(argmem: write)` + `writeonly captures(none)` on ref + `readnone` on val (if ref) + `!tbaa` (+ `willreturn` if non-trapping) | Does not clobber linear memory or other struct fields. |
+| `array.len`, `i31.get_s/u`, `ref.test`, `ref.get_desc`, `ref.func`, `ref.i31`, `any/extern.convert` | `nounwind nosync memory(none)` (+ `willreturn speculatable` if non-trapping) | Attach LLVM `range(...)` return attribute on `i31.get_s` (`[-2^30, 2^30)`), `i31.get_u` (`[0, 2^31)`), `array.len` (`[0, 2^31)`) to feed LLVM range/CVP/ConstraintElimination! |
+| `ref.cast`, `ref.as_non_null` | `nounwind nosync memory(none)` + `nonnull` return if target non-nullable (omit `willreturn` unless TNH) | Under TNH, `ref.as_non_null` emits `llvm.assume(%r != null)` and returns `%r`. |
+| `memory.size`, `table.size` | `nounwind nosync willreturn memory(inaccessiblemem: read)` | CSE'd across normal loads/stores; invalidated by `memory.grow`/`table.grow`/unknown calls. |
+| `memory.grow`, `table.grow` | `nounwind nosync willreturn memory(inaccessiblemem: readwrite)` (+ target memory/table barrier) | Acts as barrier for size queries and bounds checks. |
+| `table.get` / `table.set` / `table.copy` / `table.fill` / `table.init` | `nounwind nosync memory(target_mem1: read/write)` + `!tbaa !table_<name>` | Completely disjoint from linear memory and GC heap. |
+| `string.*` | Immutable string ops: `memory(none) nosync nounwind` (+ `willreturn` if non-trapping); array-based `string.new`/`encode`: `memory(argmem: read/write)` + array TBAA. | |
+| **Direct `Call`** (and `return_call`) | Derived from Binaryen's `GlobalEffects` (`target->effects` if present, else conservative `memory(readwrite)`): `nounwind` iff `!hasEH || !effects->throws_`; `willreturn` iff `!effects->mayNotReturn && (!effects->trap || TNH)`; `nosync` iff unshared/no-sync; precise `MemoryEffects`. | `return_call` tagged in side-table + followed by `ret` so it lowers back to `Call` with `isReturn = true`. |
+| **`CallIndirect` / `CallRef`** | Same, using `module->indirectCallEffects[heapType]` if available; omit `willreturn` if indirect target can trap (unless TNH). | |
+| **Shared/atomic GC & thread ops** | Omit `nosync`, conservative memory effects. | |
+
+### Skipped Constructs Initially (Pre-Scan)
+
+Before lowering a function, run a fast pre-scan (`canOptimizeFunction(func)`):
+- **Skip entire function** if it contains:
+  - Exception handling: `Try`, `TryTable`, `Rethrow`, `Pop` (note: `Throw` and
+    `ThrowRef` outside any `try`/`try_table` inside the function simply unwind
+    out to the caller and can easily be lowered as a `noreturn` opaque call
+    without `nounwind`!).
+  - Stack switching / continuations: `ContNew`, `ContBind`, `Suspend`, `Resume`,
+    `ResumeThrow`, `StackSwitch`.
+  - Functions with >8 linear memories (if address space slots are exhausted).
+- Note: Even when `module->features.hasExceptionHandling()` is enabled, a
+  function *without* `try`/`try_table` is **still optimized**! Any `call` that
+  might throw to the caller simply omits `nounwind`, which is 100% sound in LLVM.
+
+---
+
+## 8. LLVM 22 Optimization Pipeline Configuration
+
+1. **TargetMachine & TTI**:
+   - Initialize WebAssembly target once (`std::call_once` calling
+     `LLVMInitializeWebAssemblyTargetInfo`, `Target`, `TargetMC`).
+   - Create `WebAssemblyTargetMachine` with triple `wasm32-unknown-unknown` (or
+     `wasm64-unknown-unknown` for memory64) and feature string mapped from
+     `module->features` (`+simd128`, `+relaxed-simd`, `+sign-ext`,
+     `+nontrapping-fptoint`, `+bulk-memory`, `+mutable-globals`, `+multivalue`,
+     `+tail-call`, `+atomics`, `+reference-types`, `+wide-arithmetic`).
+2. **Disable C Library Assumptions**:
+   - Register `TargetLibraryAnalysis` with `TargetLibraryInfoImpl::disableAllFunctions()`
+     so LLVM never synthesizes libc calls (`memcpy`, `memset`, `memcmp`,
+     `strlen`, `bcmp`, `exp2`, `sin`, etc.).
+3. **Curated New Pass Manager Pipeline (`PassBuilder`)**:
+   - Map `PassOptions` -> `OptimizationLevel`:
+     - `shrinkLevel >= 2` -> `Oz`, `shrinkLevel == 1` -> `Os`
+     - `optimizeLevel >= 3` -> `O3`, `2` -> `O2`, `1` -> `O1`, default -> `O2`
+   - **Critical customizations**:
+     - Always run `mem2reg` (`PromotePass`) first.
+     - Always pass **`no-switch-to-lookup`** to `simplifycfg`! Otherwise LLVM's
+       `SwitchToLookupTable` creates new constant global arrays in data memory,
+       which we cannot allocate into Wasm's linear memory without colliding with
+       the module's memory layout.
+     - Set `PipelineTuningOptions::LoopVectorization = false` and
+       `SLPVectorization = false` initially (avoiding arbitrary non-128-bit
+       vector synthesis until Phase 4).
+     - Set `LoopUnrolling = (shrinkLevel == 0)`.
+     - Gate `loop-idiom` / `memcpyopt` (which emit `llvm.memcpy`/`llvm.memset`)
+       on `module->features.hasBulkMemory()` (or lower them back to loops).
+     - End with `unreachableblockelim` so Relooper never processes dead blocks.
+   - **No-Change Fast Path**: Snapshot a lightweight IR fingerprint right after
+     `mem2reg` (or track `PreservedAnalyses::areAllPreserved()`). If the
+     optimization pipeline made zero IR changes, skip lifting/Relooper completely
+     and keep the original Binaryen IR untouched!
+
+---
+
+## 9. Converting Optimized LLVM IR Back to Binaryen IR
+
+### Step 1: Feasibility Check & Safe Per-Function Bailout
+Scan the optimized LLVM `Function`:
+- Verify every instruction, type, and intrinsic is supported (no leftover
+  unpromoted escaping `alloca`s, no unsupported integer widths like `i256`, no
+  unsupported vector types, no unknown external calls or newly synthesized
+  globals).
+- If anything is unsupported, cleanly abort and leave the original Binaryen
+  `Function` untouched. This makes incremental rollout and fuzzing rock-solid.
+
+### Step 2: Binaryen `Type` Recovery (Fixed-Point `LUBFinder`)
+- Non-reference LLVM values map deterministically (`i1..i32 -> i32`,
+  `i33..i64 -> i64`, `float -> f32`, `double -> f64`, `<16 x i8> -> v128`,
+  `{...} -> Tuple`).
+- For non-integral pointer values (`ptr addrspace(10..24)`):
+  - Seed known types from `Argument`s, `@__byn.*` call returns (`OpaqueOps`),
+    `GlobalVariable` loads, and `ConstantPointerNull` (bottom nullable ref for
+    that address space, or top ref if `!hasGC()`).
+  - Run a monotone fixed-point loop over `PHINode`, `SelectInst`, `FreezeInst`,
+    `ExtractValueInst` using Binaryen's `LUBFinder` (`src/ir/lubs.h`), ignoring
+    `undef`/`poison` inputs.
+  - Defensively verify every reference operand satisfies `Type::isSubType`; bail
+    out on any unexpected violation.
+
+### Step 3: Integer Bitwidth Legalization (Always-Zero-Extended Invariant)
+LLVM middle-end passes routinely create `i1`, `i8`, `i16`, `i24`, `i31`, `i48`,
+`i128`, etc.
+- **Invariant for `iN` (`N < 32` in `i32`, `32 < N < 64` in `i64`)**: upper
+  `W - N` bits are **always zero**:
+  - `icmp` / `fcmp` -> Wasm comparison (already produces 0 or 1!).
+  - `zext iN -> iM` -> **no-op** (or `i64.extend_i32_u` crossing 32->64).
+  - `and` / `or` / `xor` / `lshr` / `udiv` / `urem` / `ctpop` / `select` /
+    `br i1` / unsigned `icmp` -> **no masking needed**!
+  - `load i8` / `load i16` -> `i32.load8_u` / `i32.load16_u` (already
+    zero-extended!); `load i8` + `sext` fuses to `i32.load8_s`.
+  - `add` / `sub` / `mul` / `shl` / `trunc` -> mask result with `& ((1ULL << N) - 1)`.
+  - `sext` / signed `icmp` / `ashr` / `sdiv` / `srem` -> sign-extend operands
+    (`extend8_s`/`extend16_s` if `sign-ext` enabled, else shift-left + `shr_s`),
+    then mask result if `N < W`.
+- **`i128`**: Lower common patterns (`add`/`sub`/`mul`/`zext`/`trunc`/`lshr`,
+  especially from `IndVarSimplify` or `WideIntAddSub`/`WideIntMul`) to
+  `WideIntAddSub`/`WideIntMul` (when `wide-arithmetic` is enabled) or split
+  `(lo, hi)` `i64` pairs; bail out on exotic `> 64`-bit operations like `i128`
+  division or `i256`.
+
+### Step 4: Standard LLVM Intrinsics Lowering
+Support all intrinsics commonly synthesized by LLVM 22's middle-end:
+- `llvm.abs`, `llvm.smin`, `llvm.smax`, `llvm.umin`, `llvm.umax` -> `select` + cmp
+- `llvm.fshl`, `llvm.fshr` -> `rotl`/`rotr` (when `a == b` and width 32/64),
+  else shift/or sequence
+- `llvm.ctlz`, `llvm.cttz`, `llvm.ctpop` -> `clz`/`ctz`/`popcnt` (adjusted for
+  narrow widths)
+- `llvm.bswap`, `llvm.bitreverse` -> shift/mask sequences
+- `llvm.uadd/sadd/usub/ssub/umul/smul.with.overflow` -> `{result, overflow}`
+- `llvm.uadd/sadd/usub/ssub/ushl/sshl.sat` -> saturating arithmetic
+- `llvm.scmp`, `llvm.ucmp` -> `(a > b) - (a < b)`
+- `llvm.minimum`, `llvm.maximum`, `llvm.minnum`, `llvm.maxnum`, `llvm.fabs`,
+  `llvm.copysign`, `llvm.ceil`, `llvm.floor`, `llvm.trunc`, `llvm.roundeven`,
+  `llvm.sqrt`, `llvm.fptosi.sat`, `llvm.fptoui.sat`, `llvm.fmuladd`
+- `llvm.memcpy`, `llvm.memmove` -> `MemoryCopy`; `llvm.memset` -> `MemoryFill`
+- `llvm.assume`, `llvm.lifetime.*`, `llvm.dbg.*`, `llvm.experimental.noalias.scope.decl` -> drop (no-op)
+- `llvm.expect*` -> return first arg; `llvm.is.constant` -> `0`; `llvm.trap` -> `Unreachable`
+- `llvm.wasm.*` -> corresponding Binaryen Wasm nodes
+
+### Step 5: Pointer / GEP / Linear Memory Reconstruction
+- Every `ptr addrspace(1 + m)` represents a byte offset inside Wasm memory `m`:
+  - Base global `@__byn_mem_<m>` -> offset `0`
+  - `GEPOperator` (including `ConstantExpr` GEPs!) -> integer offset addition
+  - `PHINode` / `SelectInst` of `ptr addrspace(1 + m)` -> `i32` (memory32) or
+    `i64` (memory64) offset local! (Handles pointer induction variables created
+    by `IndVarSimplify`/`LSR`!)
+  - `load` / `store`: decompose pointer into `(baseExpr, constOffset)` where
+    `constOffset >= 0` came from a non-wrapping GEP (`nuw`), emit Binaryen
+    `Load`/`Store` with `memory = m`, `offset = constOffset`.
+  - Pair/elide `@__byn.check_mem` calls with their adjacent `load`/`store`;
+    lower any orphaned `@__byn.check_mem` to a bounds-checking `load8_u`.
+
+### Step 6: Intra-Block Mini-Stackification (Tree Reconstruction)
+Inside each LLVM `BasicBlock`, instead of spilling every SSA value to a local:
+- Inline an instruction `I`'s Binaryen `Expression*` directly into its single
+  user `U` if:
+  1. `I->hasOneUse()` and `U` is in the same `BasicBlock` (not a `PHINode`), and
+  2. Either `I` is side-effect-free (and doesn't read state modified between `I`
+     and `U`), OR `I` immediately precedes `U` in Wasm's left-to-right operand
+     evaluation order with no intervening side effects.
+- Otherwise allocate a Wasm local for `I`, emit `(local.set $loc <expr>)` in
+  block order, and emit `(local.get $loc)` at uses.
+- For LLVM `ConstantExpr` operands, lower them inline on demand.
+
+### Step 7: Control Flow Reconstruction via `CFG::Relooper`
+
+1. Create one `CFG::Block*` per reachable LLVM `BasicBlock*` (in RPO order).
+2. **PHI Deconstruction (Parallel Copy Sequentialization)**:
+   - For each CFG edge `(PredBB -> SuccBB)`, collect all `(phiLocal, incomingVal)`
+     pairs for `SuccBB`'s PHIs (skipping self-copies and `undef`/`poison`).
+   - Run standard **parallel copy sequentialization**:
+     - Emit copies whose destination is not read by any remaining pending copy
+       (topological order).
+     - Break cycles (the classic Swap problem, e.g. `a <- b; b <- a`) using a
+       fresh temporary local of that type.
+   - Attach the resulting Binaryen `Block*` to `CFG::Branch::Code` (which
+     `Relooper` already executes after evaluating the branch condition and right
+     before branching!).
+3. **Terminators**:
+   - `ReturnInst`: emit Binaryen `Return` at end of `CFG::Block->Code`.
+   - `UnreachableInst`: emit Binaryen `Unreachable` at end of `CFG::Block->Code`.
+   - `BranchInst` (unconditional, or conditional with `TrueBB == FalseBB`):
+     single `AddBranchTo(cfgDest, nullptr, phiCode)`.
+   - `BranchInst` (conditional, distinct targets):
+     - Materialize `Cond` into a local if it has any side effects (required by
+       `Relooper`, which may duplicate/negate/reorder `Branch::Condition`).
+     - `AddBranchTo(cfgTrue, condExpr, truePhiCode)` and
+       `AddBranchTo(cfgFalse, nullptr, falsePhiCode)`.
+   - `SwitchInst` (**Critical `Relooper` pitfall handled!**):
+     - `Relooper.cpp` builds a dense `br_table` of size `max(SwitchValues) + 1`.
+       Passing sparse, negative, or `i64` LLVM switch case values directly to
+       `AddSwitchBranchTo` would cause catastrophic memory/code blowup!
+     - **Solution**: Sort cases (omitting cases whose target equals `DefaultBB`
+       so they fall into default, which also satisfies `Relooper`'s one-edge-per-
+       `(from, to)` invariant). Partition into:
+       - **Dense clusters** (e.g. `span <= max(2 * count, 64)` and fits in `u32`):
+         shift condition by `-minVal` (wrapping subtract, plus upper-bound check
+         for `i64`) and emit `AddSwitchBranchTo` with compact `0`-based indices!
+       - **Sparse cases / multiple clusters**: emit a balanced binary-search
+         tree of tiny synthetic `CFG::Block`s (`if (cond < pivot) ... else ...`)
+         or short `if`-chains (`AddBranchTo` with `cond == caseVal`).
+4. **Relooper Rendering & Fixups**:
+   - `relooper.SetMinSize(runner->options.shrinkLevel > 0)`.
+   - `relooper.Calculate(entryCfgBlock)` and `relooper.Render(relooperBuilder)`.
+   - If the function has a concrete result type and `body->type == Type::none`
+     (Relooper boilerplate fallthrough), append `unreachable` (matching
+     `ReReloop.cpp`).
+   - Clear stale `func->debugLocations`, `func->codeAnnotations`, and non-param
+     `func->localNames`.
+   - Call **`TypeUpdating::handleNonDefaultableLocals(func, *module)`** to fix
+     any non-nullable ref locals whose structural dominance was broken by
+     Relooper!
+   - Call `ReFinalize().walkFunctionInModule(func, module)`.
+
+### Step 8: Post-LLVM Binaryen Cleanup & Profitability Gate
+
+Run a fast nested per-function Binaryen cleanup pipeline on each converted
+function to eliminate Relooper scaffolding, temporary locals, and shift masks:
+- `remove-unused-brs`
+- `merge-blocks`
+- `simplify-locals`
+- `coalesce-locals`
+- `reorder-locals`
+- `vacuum`
+- `optimize-instructions`
+- `remove-unused-names`
+- `dce`
+- `local-subtyping` (when GC is enabled, to re-tighten nullable ref locals back
+  to non-nullable wherever structural dominance holds after cleanup)
+
+Optionally (when `--pass-arg=llvm-size-guard` or under `-Os`/`-Oz`), compare
+the post-cleanup function's `Measurer::measure` cost against the saved original
+function and keep the original if LLVM+Relooper made it larger.
+
+---
+
+## 10. Phased Implementation Roadmap
+
+### Phase 0: Build Plumbing & Pass Skeleton
+- Update `CMakeLists.txt` and `third_party/llvm-project/CMakeLists.txt` to
+  isolate `llvm_dwarf` symbols and scope `third_party/llvm-project/include`.
+- Add `BUILD_LLVM_OPT` option and `src/passes/llvm/CMakeLists.txt` linking
+  LLVM 22 (`-lLLVM-22`).
+- Register `--llvm` pass in `src/passes/pass.cpp` and `src/passes/passes.h`.
+- Wire `llvm-opt` feature into `test/lit/lit.site.cfg.py.in`.
+- Verify clean build with both `-DBUILD_LLVM_OPT=ON` (with `BUILD_LLVM_DWARF=ON`
+  and `OFF`) and `-DBUILD_LLVM_OPT=OFF`, plus a trivial round-trip lit test.
+
+### Phase 1: MVP — Scalar Types & Full Function Control Flow
+- `BinaryenToLLVM`: `i32`/`i64`/`f32`/`f64`, `Const`, `Unary`, `Binary`,
+  `Select`, `Drop`, `Nop`, `LocalGet`, `LocalSet`/`Tee`, `Block`, `If`, `Loop`,
+  `Break`, `Switch`, `Return`, `Unreachable`.
+- Entry `alloca` + `PromotePass` (`mem2reg`), exact Wasm trap/shift/`rem_s`/FP
+  semantics, TNH and `fastMath` modes, no `mustprogress`.
+- `LLVMOptimizer`: `WebAssemblyTargetMachine`, `TLII.disableAllFunctions()`,
+  curated New PM pipeline with `no-switch-to-lookup`, no-change fast-path.
+- `LLVMToBinaryen`: feasibility bailout, integer bitwidth legalization, core
+  LLVM intrinsics, mini-stackification, parallel-copy PHI sequentialization,
+  dense/sparse `switch` lowering, `CFG::Relooper`, post-cleanup passes.
+- **Validation**: Lit tests + `wasm-opt -ttf --fuzz-exec --llvm` (MVP scalar
+  subset, both default and `--traps-never-happen`).
+
+### Phase 2: Linear Memory, Globals, Calls, Multi-Memory & Memory64
+- Per-memory address spaces `addrspace(1 + m)`, `align 1`,
+  `null_pointer_is_valid`, `@__byn.check_mem` (non-TNH) vs `gep nuw` (TNH),
+  pointer-PHI / GEP reconstruction, `memory.size`/`grow`/`copy`/`fill`/`init`/
+  `data.drop`.
+- Wasm globals as LLVM `GlobalVariable`s (`constant` for immutable) with
+  per-global `!tbaa`.
+- Direct `Call` (and `return_call`), `CallIndirect` annotated using Binaryen's
+  `GlobalEffects` (`func->effects` / `module->indirectCallEffects`).
+- Enable `loop-idiom` / `memcpyopt` when `hasBulkMemory()`.
+- **Validation**: Lit tests + full MVP/bulk-memory/multi-memory/memory64
+  differential fuzzing via `scripts/fuzz_opt.py`.
+
+### Phase 3: Reference Types, Wasm GC, Tuples, Tables & Strings
+- Non-integral pointer address spaces (`ni:10..14,20..24`), `OpaqueOps` registry
+  with call-site attribute specialization, `LUBFinder` fixed-point type recovery.
+- Hierarchical `!tbaa` for Wasm GC struct fields and arrays + `argmem`/`noalias`/
+  `nonnull`/`captures(none)`/`range` attributes.
+- `RefNull`, `RefIsNull`, `RefEq`, `RefFunc`, `RefAs`, `RefI31`, `I31Get`,
+  `RefTest`, `RefCast`, `RefGetDesc`, `BrOn`, `CallRef`, `StructNew/Get/Set`,
+  `ArrayNew*/Get/Set/Len/Copy/Fill/Init*`, `Table*`, `TupleMake`/`TupleExtract`,
+  `String*`.
+- `TypeUpdating::handleNonDefaultableLocals` + `local-subtyping` cleanup.
+- **Validation**: Lit tests (including GC CSE across linear memory and across
+  disjoint struct fields, non-nullable ref PHIs, `br_on_*`) + `--all-features`
+  GC fuzzing with `wasm-opt -ttf --fuzz-exec --llvm`.
+
+### Phase 4: SIMD, Atomics & Wide Arithmetic
+- Canonical `<16 x i8>` representation for `v128`:
+  - First map exotic SIMD ops via opaque calls + simple ops natively, then map
+    full Wasm SIMD to LLVM vector IR + `@llvm.wasm.*` intrinsics.
+  - Experimental opt-in (`--pass-arg=llvm-vectorize`) for SLP/LoopVectorize with
+    128-bit vector legalization.
+- Native LLVM atomics (`load atomic`, `store atomic`, `atomicrmw`, `cmpxchg`,
+  `fence`) with Wasm alignment trap handling.
+- Native `i128` mapping for `WideIntAddSub` / `WideIntMul`.
+
+### Phase 5: Benchmarking, Tuning & Future Extensions
+- Benchmark speed, code size, and compile time on real-world Wasm suites
+  (Emscripten C/C++, Rust, J2CL/Dart/Kotlin WasmGC).
+- Tune the LLVM pipeline specifically for Wasm (e.g., deciding whether to run
+  `--llvm` before or interleaved with Binaryen's `-O2`/`-O3`/`-Os` pipeline,
+  and tuning Relooper / unrolling / size-guard heuristics).
+- **Future TODOs**:
+  - **Exception Handling (`try`/`try_table`)**: (a) Region-based optimization
+    that outlines/skips only `try`/`try_table` subtrees while optimizing the
+    rest of the function; (b) Full lowering to LLVM `invoke`/`catchswitch`/
+    `catchpad`/`cleanuppad` using LLVM's Wasm EH intrinsics.
+  - **Stack Switching / Continuations**: Region-skipping or opaque modeling once
+    spec stabilizes.
+  - **Better CFG Structuring**: Evaluate Ramsey's "Beyond Relooper" (Stackifier
+    / dominator-tree structuring) as a replacement/complement to `Relooper` if
+    Relooper's label variables or block duplication cause regressions on complex
+    CFGs.
+  - **Module/SCC-level mode**: Optional multi-function LLVM module mode for
+    cross-function LLVM IPSCCP / inlining.
+  - **DWARF & Branch Hints**: Preserve `debugLocations` via LLVM `!dbg` and
+    `codeAnnotations` (branch hints) via LLVM `!prof` branch weights.
+
+---
+
+## 11. Testing, Fuzzing & Verification Strategy
+
+1. **Targeted Lit Tests (`test/lit/passes/llvm-*.wast`, `REQUIRES: llvm-opt`)**:
+   - Loop optimizations Binaryen cannot do (closed-form loop deletion, LICM with
+     aliasing/TBAA, induction variable simplification, loop unswitching).
+   - Semantic corner cases: `div_s`/`div_u`/`rem_s`/`rem_u` by 0, `INT_MIN / -1`,
+     **`INT_MIN % -1 == 0`** (both default and `--traps-never-happen`), shift
+     counts >= 32/64, `clz(0)`/`ctz(0)`, `f32.min`/`max` with NaN & `-0.0`,
+     infinite loops preserved without `mustprogress`, unaligned loads/stores,
+     address-0 loads/stores, overlapping `memory.copy`, 32-bit `base + offset`
+     wraparound traps, dead trapping loads preserved in non-TNH mode.
+   - CFG & PHI edge cases: PHI swap cycle (`a, b = b, a`), lost-copy edge,
+     sparse / negative / `i64` `switch` clustering, irreducible loops, `br_if`
+     carrying values, unreachable code inside nested blocks.
+   - GC & Alias tests (using `--pass-arg=llvm-dump-ir` and output checks):
+     `struct.get` CSE across linear memory store and across write to another
+     field, two `struct.new`s NOT CSE'd, `ref.is_null` folded via `nonnull`,
+     non-nullable ref PHIs fixed by `handleNonDefaultableLocals`, skipping
+     functions containing `try`/`try_table`/`cont.new`.
+2. **Differential Fuzzing**:
+   - Add `"--llvm"` to the list of fuzzed passes in `scripts/fuzz_opt.py` (when
+     built with `BUILD_LLVM_OPT`, or gated gracefully) so the fuzzer constantly
+     exercises `--llvm` across random modules, feature combinations, and pass
+     pipelines (including `--traps-never-happen`, `--fast-math`, GC, SIMD,
+     etc.).
+   - Also run targeted `wasm-opt -ttf --fuzz-exec --llvm` runs during each
+     phase, using `wasm-reduce` to minimize any discrepancy or validator
+     failure.
+3. **Validation Invariants**:
+   - Run `llvm::verifyFunction` before and after LLVM optimization in assert
+     builds.
+   - Binaryen's `WasmValidator` runs automatically after `--llvm` in debug/test
+     builds.
+
+---
+
+## 12. Key Risks & Mitigations
+
+| Risk | Mitigation |
+|---|---|
+| **`third_party/llvm-project` vs. `libLLVM-22.so` symbol/header crash** | Hide `llvm_dwarf` symbols (`STATIC` + `-fvisibility=hidden` + `--exclude-libs`), scope vendored includes, isolate LLVM 22 in `binaryen_llvm` target. |
+| **Wasm vs. LLVM UB/trap miscompilations** (`rem_s`, shifts, `align`, addr 0, `mustprogress`, trapping loads/calls, `struct.new` CSE) | Explicit rules in Sections 6-7, verified on LLVM 22, backed by continuous `--fuzz-exec` differential fuzzing. |
+| **`Relooper` blowup on sparse/`i64` switches or irreducible CFG overhead** | Dense-cluster + binary-search switch lowering before Relooper; no-change fast-path; post-Relooper Binaryen cleanup; optional size/cost guard. |
+| **LLVM passes synthesizing unlowerable IR** (lookup-table globals, libc calls, `i256`, exotic vectors/intrinsics) | `no-switch-to-lookup`, `TLII.disableAllFunctions()`, vectorizers off initially, full intrinsic/bitwidth legalization, and clean per-function bailout fallback. |
+| **Non-nullable GC ref locals failing Wasm structural dominance after Relooper** | Run `TypeUpdating::handleNonDefaultableLocals` right after Relooper, followed by `local-subtyping` during cleanup. |
+| **Compile-time overhead** | `isFunctionParallel()` with per-thread `LLVMContext`; no-change fast-path; skip tiny/trivial functions if unprofitable; reuse LLVM `PassBuilder`/TargetMachine per worker thread. |

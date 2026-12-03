@@ -73,4 +73,11 @@ SET(llvm_dwarf_SOURCES
   YAMLParser.cpp # XXX needed?
   YAMLTraits.cpp
 )
-add_library(llvm_dwarf OBJECT ${llvm_dwarf_SOURCES})
+add_library(llvm_dwarf STATIC ${llvm_dwarf_SOURCES})
+target_include_directories(llvm_dwarf SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+set_target_properties(llvm_dwarf PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  C_VISIBILITY_PRESET hidden
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+)

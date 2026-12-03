@@ -48,6 +48,8 @@ if(EMSCRIPTEN)
   set(BUILD_LLVM_DWARF OFF)
 endif()
 
+option(BUILD_LLVM_OPT "Enable LLVM 22 optimization pass" OFF)
+
 option(BUILD_SHARED_LIBS "Build using shared libraries" ON)
 if(MSVC OR EMSCRIPTEN)
   # We don't have dllexport declarations set up for Windows yet.
@@ -226,9 +228,6 @@ endfunction()
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
 include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/FP16/include)
-if(BUILD_LLVM_DWARF)
-  include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llvm-project/include)
-endif()
 
 # Add output directory to include path so config.h can be found
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
@@ -549,7 +548,34 @@ target_compile_features(binaryen PUBLIC cxx_std_20)
 target_link_libraries(binaryen PUBLIC Threads::Threads)
 binaryen_setup_rpath(binaryen)
 if(BUILD_LLVM_DWARF)
+  target_include_directories(binaryen SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llvm-project/include)
   target_link_libraries(binaryen PRIVATE llvm_dwarf)
+  if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND BUILD_SHARED_LIBS)
+    # Hide all vendored llvm::* symbols (including weak template instantiations
+    # from suffix_tree/wasm-debug) from libbinaryen's dynamic symbol table so
+    # they cannot collide with system LLVM libraries (e.g. BUILD_LLVM_OPT).
+    set(HIDE_LLVM_VERSION_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/hide_llvm.version")
+    file(WRITE "${HIDE_LLVM_VERSION_SCRIPT}"
+      "{\n  global: *;\n  local:\n    extern \"C++\" {\n      llvm::*;\n    };\n};\n")
+    target_link_options(binaryen PRIVATE
+      "-Wl,--exclude-libs,libllvm_dwarf.a"
+      "-Wl,--version-script=${HIDE_LLVM_VERSION_SCRIPT}")
+  endif()
+endif()
+
+if(BUILD_LLVM_OPT)
+  find_package(LLVM REQUIRED CONFIG
+    HINTS /usr/lib/llvm-22/lib/cmake/llvm)
+  if(NOT LLVM_VERSION_MAJOR EQUAL 22)
+    message(FATAL_ERROR "BUILD_LLVM_OPT requires LLVM 22, found ${LLVM_PACKAGE_VERSION} at ${LLVM_DIR}")
+  endif()
+  message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} at ${LLVM_DIR}")
+  add_subdirectory(src/passes/llvm)
+  target_compile_definitions(binaryen PRIVATE BUILD_LLVM_OPT)
+  target_link_libraries(binaryen PRIVATE binaryen_llvm)
+  if(NOT BUILD_SHARED_LIBS AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+    target_link_options(binaryen PUBLIC "-Wl,--export-dynamic")
+  endif()
 endif()
 
 if(BUILD_MIMALLOC)

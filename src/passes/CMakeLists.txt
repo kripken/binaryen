@@ -62,6 +62,7 @@ set(passes_SOURCES
   J2CLOpts.cpp
   LegalizeJSInterface.cpp
   LimitSegments.cpp
+  LLVMOpt.cpp
   LLVMMemoryCopyFillLowering.cpp
   LocalCSE.cpp
   LocalSubtyping.cpp
@@ -163,3 +164,6 @@ if(EMSCRIPTEN)
   list(REMOVE_ITEM passes_SOURCES "Outlining.cpp")
 endif()
 target_sources(binaryen PRIVATE ${passes_SOURCES})
+if(BUILD_LLVM_DWARF AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+  set_source_files_properties(Outlining.cpp PROPERTIES COMPILE_OPTIONS "-fvisibility-inlines-hidden")
+endif()

@@ -33,4 +33,7 @@ else()
     ${support_SOURCES}
   )
   target_sources(binaryen PRIVATE ${support_with_suffix_tree_SOURCES})
+  if(BUILD_LLVM_DWARF AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+    set_source_files_properties(suffix_tree.cpp PROPERTIES COMPILE_OPTIONS "-fvisibility-inlines-hidden")
+  endif()
 endif()

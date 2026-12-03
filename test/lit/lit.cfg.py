@@ -33,6 +33,9 @@ for tool in ('not', 'foreach'):
 if 'linux' in sys.platform:
     config.available_features.add('linux')
 
+if getattr(config, 'build_llvm_opt', False):
+    config.available_features.add('llvm-opt')
+
 # Finds the given executable 'program' in PATH.
 # Operates like the Unix tool 'which'.
 # This is similar to script/test/shared.py, but does not use binaryen_root, and
