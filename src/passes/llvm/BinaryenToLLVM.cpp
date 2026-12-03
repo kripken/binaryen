@@ -43,12 +43,12 @@ namespace wasm::LLVMBridge {
 
 namespace {
 
-bool isPhase1Type(Type t) {
+bool isPhase2Type(Type t) {
   return t == Type::none || t == Type::unreachable || t == Type::i32 ||
          t == Type::i64 || t == Type::f32 || t == Type::f64;
 }
 
-bool isPhase1UnaryOp(UnaryOp op) {
+bool isPhase2UnaryOp(UnaryOp op) {
   switch (op) {
     case ClzInt32:
     case ClzInt64:
@@ -116,7 +116,7 @@ bool isPhase1UnaryOp(UnaryOp op) {
   }
 }
 
-bool isPhase1BinaryOp(BinaryOp op) {
+bool isPhase2BinaryOp(BinaryOp op) {
   switch (op) {
     case AddInt32:
     case SubInt32:
@@ -202,13 +202,39 @@ bool isPhase1BinaryOp(BinaryOp op) {
 
 struct SupportScanner
   : public PostWalker<SupportScanner, UnifiedExpressionVisitor<SupportScanner>> {
+  const LLVMState& state;
   bool supported = true;
+
+  explicit SupportScanner(const LLVMState& state) : state(state) {}
+
+  bool checkMemorySupported(Name memName, bool requireUnshared = false) {
+    auto it = state.memoryIndices.find(memName);
+    if (it == state.memoryIndices.end() || it->second >= kMaxLinearMemories) {
+      return false;
+    }
+    if (requireUnshared && state.memories[it->second]->shared) {
+      return false;
+    }
+    return true;
+  }
+
+  bool checkSigSupported(Signature sig) {
+    if (!isPhase2Type(sig.results)) {
+      return false;
+    }
+    for (Type p : sig.params) {
+      if (!isPhase2Type(p)) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   void visitExpression(Expression* curr) {
     if (!supported) {
       return;
     }
-    if (!isPhase1Type(curr->type)) {
+    if (!isPhase2Type(curr->type)) {
       supported = false;
       return;
     }
@@ -226,17 +252,98 @@ struct SupportScanner
       case Expression::DropId:
       case Expression::ReturnId:
       case Expression::UnreachableId:
+      case Expression::DataDropId:
         return;
       case Expression::UnaryId:
-        if (!isPhase1UnaryOp(curr->cast<Unary>()->op)) {
+        if (!isPhase2UnaryOp(curr->cast<Unary>()->op)) {
           supported = false;
         }
         return;
       case Expression::BinaryId:
-        if (!isPhase1BinaryOp(curr->cast<Binary>()->op)) {
+        if (!isPhase2BinaryOp(curr->cast<Binary>()->op)) {
           supported = false;
         }
         return;
+      case Expression::GlobalGetId: {
+        auto* g = state.wasmModule->getGlobal(curr->cast<GlobalGet>()->name);
+        if (!isPhase2Type(g->type)) {
+          supported = false;
+        }
+        return;
+      }
+      case Expression::GlobalSetId: {
+        auto* g = state.wasmModule->getGlobal(curr->cast<GlobalSet>()->name);
+        if (!isPhase2Type(g->type)) {
+          supported = false;
+        }
+        return;
+      }
+      case Expression::LoadId: {
+        auto* ld = curr->cast<Load>();
+        if (ld->isAtomic() ||
+            !checkMemorySupported(ld->memory, /*requireUnshared=*/true) ||
+            (ld->bytes != 1 && ld->bytes != 2 && ld->bytes != 4 &&
+             ld->bytes != 8)) {
+          supported = false;
+        }
+        return;
+      }
+      case Expression::StoreId: {
+        auto* st = curr->cast<Store>();
+        if (st->isAtomic() ||
+            !checkMemorySupported(st->memory, /*requireUnshared=*/true) ||
+            !isPhase2Type(st->valueType) ||
+            (st->bytes != 1 && st->bytes != 2 && st->bytes != 4 &&
+             st->bytes != 8)) {
+          supported = false;
+        }
+        return;
+      }
+      case Expression::MemorySizeId:
+        if (!checkMemorySupported(curr->cast<MemorySize>()->memory)) {
+          supported = false;
+        }
+        return;
+      case Expression::MemoryGrowId:
+        if (!checkMemorySupported(curr->cast<MemoryGrow>()->memory)) {
+          supported = false;
+        }
+        return;
+      case Expression::MemoryCopyId: {
+        auto* mc = curr->cast<MemoryCopy>();
+        if (!checkMemorySupported(mc->destMemory, /*requireUnshared=*/true) ||
+            !checkMemorySupported(mc->sourceMemory, /*requireUnshared=*/true)) {
+          supported = false;
+        }
+        return;
+      }
+      case Expression::MemoryFillId:
+        if (!checkMemorySupported(curr->cast<MemoryFill>()->memory,
+                                  /*requireUnshared=*/true)) {
+          supported = false;
+        }
+        return;
+      case Expression::MemoryInitId:
+        if (!checkMemorySupported(curr->cast<MemoryInit>()->memory,
+                                  /*requireUnshared=*/true)) {
+          supported = false;
+        }
+        return;
+      case Expression::CallId: {
+        auto* call = curr->cast<Call>();
+        auto* target = state.wasmModule->getFunctionOrNull(call->target);
+        if (!target || !checkSigSupported(target->getSig())) {
+          supported = false;
+        }
+        return;
+      }
+      case Expression::CallIndirectId: {
+        auto* call = curr->cast<CallIndirect>();
+        if (!checkSigSupported(call->heapType.getSignature())) {
+          supported = false;
+        }
+        return;
+      }
       default:
         supported = false;
         return;
@@ -244,19 +351,20 @@ struct SupportScanner
   }
 };
 
-bool canLowerFunction(Function* func) {
+bool canLowerFunction(const LLVMState& state) {
+  auto* func = state.wasmFunc;
   if (!func->body) {
     return false;
   }
-  if (!isPhase1Type(func->getResults())) {
+  if (!isPhase2Type(func->getResults())) {
     return false;
   }
   for (Index i = 0; i < func->getNumLocals(); ++i) {
-    if (!isPhase1Type(func->getLocalType(i))) {
+    if (!isPhase2Type(func->getLocalType(i))) {
       return false;
     }
   }
-  SupportScanner scanner;
+  SupportScanner scanner(state);
   scanner.walk(func->body);
   return scanner.supported;
 }
@@ -307,6 +415,30 @@ struct Lowerer {
     builder.SetInsertPoint(contBB);
   }
 
+  llvm::Value* makeMemPtr(unsigned memIdx,
+                          llvm::Value* baseIdx,
+                          uint64_t offset) {
+    auto* memGV = state.getOrCreateMemoryGlobal(memIdx);
+    Memory* mem = state.memories[memIdx];
+    auto* i8Ty = builder.getInt8Ty();
+    auto nw = llvm::GEPNoWrapFlags::noUnsignedWrap();
+    llvm::Value* ptr = builder.CreateGEP(i8Ty, memGV, baseIdx, "", nw);
+    if (offset != 0) {
+      llvm::Value* offVal =
+        mem->is64() ? builder.getInt64(offset)
+                    : builder.getInt32(static_cast<uint32_t>(offset));
+      ptr = builder.CreateGEP(i8Ty, ptr, offVal, "", nw);
+    }
+    return ptr;
+  }
+
+  bool isStaticMemOverflow(Memory* mem, uint64_t offset, uint32_t bytes) const {
+    if (!mem->is64()) {
+      return offset + uint64_t(bytes) > 0x100000000ULL;
+    }
+    return offset > std::numeric_limits<uint64_t>::max() - (bytes - 1);
+  }
+
   llvm::Value* emit(Expression* curr) {
     if (!curr || isTerminated()) {
       return nullptr;
@@ -328,6 +460,30 @@ struct Lowerer {
         return emitLocalGet(curr->cast<LocalGet>());
       case Expression::LocalSetId:
         return emitLocalSet(curr->cast<LocalSet>());
+      case Expression::GlobalGetId:
+        return emitGlobalGet(curr->cast<GlobalGet>());
+      case Expression::GlobalSetId:
+        return emitGlobalSet(curr->cast<GlobalSet>());
+      case Expression::LoadId:
+        return emitLoad(curr->cast<Load>());
+      case Expression::StoreId:
+        return emitStore(curr->cast<Store>());
+      case Expression::MemorySizeId:
+        return emitMemorySize(curr->cast<MemorySize>());
+      case Expression::MemoryGrowId:
+        return emitMemoryGrow(curr->cast<MemoryGrow>());
+      case Expression::MemoryCopyId:
+        return emitMemoryCopy(curr->cast<MemoryCopy>());
+      case Expression::MemoryFillId:
+        return emitMemoryFill(curr->cast<MemoryFill>());
+      case Expression::MemoryInitId:
+        return emitMemoryInit(curr->cast<MemoryInit>());
+      case Expression::DataDropId:
+        return emitDataDrop(curr->cast<DataDrop>());
+      case Expression::CallId:
+        return emitCall(curr->cast<Call>());
+      case Expression::CallIndirectId:
+        return emitCallIndirect(curr->cast<CallIndirect>());
       case Expression::ConstId:
         return emitConst(curr->cast<Const>());
       case Expression::UnaryId:
@@ -345,8 +501,253 @@ struct Lowerer {
         emitTrap();
         return nullptr;
       default:
-        WASM_UNREACHABLE("unexpected expression in Phase 1 lowerer");
+        WASM_UNREACHABLE("unexpected expression in Phase 2 lowerer");
     }
+  }
+
+  llvm::Value* emitGlobalGet(GlobalGet* curr) {
+    auto* gv = state.getOrCreateGlobalVar(curr->name);
+    auto* ld = builder.CreateLoad(state.toLLVMType(curr->type), gv);
+    ld->setMetadata(llvm::LLVMContext::MD_tbaa,
+                    state.tbaa.getGlobalTag(curr->name));
+    return ld;
+  }
+
+  llvm::Value* emitGlobalSet(GlobalSet* curr) {
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* gv = state.getOrCreateGlobalVar(curr->name);
+    auto* st = builder.CreateStore(val, gv);
+    st->setMetadata(llvm::LLVMContext::MD_tbaa,
+                    state.tbaa.getGlobalTag(curr->name));
+    return nullptr;
+  }
+
+  llvm::Value* emitLoad(Load* curr) {
+    llvm::Value* ptrIdx = emit(curr->ptr);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    unsigned memIdx = state.memoryIndices.at(curr->memory);
+    Memory* mem = state.memories[memIdx];
+    uint64_t offset = curr->offset.addr;
+    if (isStaticMemOverflow(mem, offset, curr->bytes)) {
+      emitTrap();
+      return nullptr;
+    }
+
+    if (!state.options.trapsNeverHappen) {
+      builder.CreateCall(
+        state.getOrCreateCheckMemFunc(memIdx),
+        {ptrIdx, builder.getInt64(offset), builder.getInt32(curr->bytes)});
+    }
+
+    llvm::Value* addr = makeMemPtr(memIdx, ptrIdx, offset);
+    llvm::Type* loadTy = nullptr;
+    if (curr->type == Type::f32) {
+      loadTy = builder.getFloatTy();
+    } else if (curr->type == Type::f64) {
+      loadTy = builder.getDoubleTy();
+    } else if (curr->bytes == 1) {
+      loadTy = builder.getInt8Ty();
+    } else if (curr->bytes == 2) {
+      loadTy = builder.getInt16Ty();
+    } else if (curr->bytes == 4) {
+      loadTy = builder.getInt32Ty();
+    } else {
+      loadTy = builder.getInt64Ty();
+    }
+
+    // Wasm load alignment is a hint, not a UB requirement -> always align 1.
+    auto* ld = builder.CreateAlignedLoad(loadTy, addr, llvm::Align(1));
+    ld->setMetadata(llvm::LLVMContext::MD_tbaa,
+                    state.tbaa.getMemoryTag(curr->memory));
+    llvm::Value* res = ld;
+
+    llvm::Type* targetTy = state.toLLVMType(curr->type);
+    if (loadTy != targetTy) {
+      res = curr->signed_ ? builder.CreateSExt(res, targetTy)
+                          : builder.CreateZExt(res, targetTy);
+    }
+    return res;
+  }
+
+  llvm::Value* emitStore(Store* curr) {
+    // Wasm evaluation order: ptr first, then value.
+    llvm::Value* ptrIdx = emit(curr->ptr);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+
+    unsigned memIdx = state.memoryIndices.at(curr->memory);
+    Memory* mem = state.memories[memIdx];
+    uint64_t offset = curr->offset.addr;
+    if (isStaticMemOverflow(mem, offset, curr->bytes)) {
+      emitTrap();
+      return nullptr;
+    }
+
+    if (!state.options.trapsNeverHappen) {
+      builder.CreateCall(
+        state.getOrCreateCheckMemFunc(memIdx),
+        {ptrIdx, builder.getInt64(offset), builder.getInt32(curr->bytes)});
+    }
+
+    llvm::Value* addr = makeMemPtr(memIdx, ptrIdx, offset);
+    llvm::Value* storeVal = val;
+    if (curr->valueType.isInteger()) {
+      unsigned storeBits = curr->bytes * 8;
+      if (storeVal->getType()->getIntegerBitWidth() > storeBits) {
+        storeVal =
+          builder.CreateTrunc(storeVal, builder.getIntNTy(storeBits));
+      }
+    }
+    auto* st = builder.CreateAlignedStore(storeVal, addr, llvm::Align(1));
+    st->setMetadata(llvm::LLVMContext::MD_tbaa,
+                    state.tbaa.getMemoryTag(curr->memory));
+    return nullptr;
+  }
+
+  llvm::Value* emitMemorySize(MemorySize* curr) {
+    unsigned memIdx = state.memoryIndices.at(curr->memory);
+    return builder.CreateCall(state.getOrCreateMemorySizeFunc(memIdx));
+  }
+
+  llvm::Value* emitMemoryGrow(MemoryGrow* curr) {
+    llvm::Value* delta = emit(curr->delta);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    unsigned memIdx = state.memoryIndices.at(curr->memory);
+    return builder.CreateCall(state.getOrCreateMemoryGrowFunc(memIdx), {delta});
+  }
+
+  llvm::Value* emitMemoryCopy(MemoryCopy* curr) {
+    llvm::Value* dest = emit(curr->dest);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* src = emit(curr->source);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* size = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (state.options.trapsNeverHappen) {
+      unsigned dstIdx = state.memoryIndices.at(curr->destMemory);
+      unsigned srcIdx = state.memoryIndices.at(curr->sourceMemory);
+      llvm::Value* dstPtr = makeMemPtr(dstIdx, dest, 0);
+      llvm::Value* srcPtr = makeMemPtr(srcIdx, src, 0);
+      // Wasm memory.copy permits overlapping regions -> memmove (NOT memcpy!).
+      builder.CreateMemMove(dstPtr, llvm::Align(1), srcPtr, llvm::Align(1), size);
+    } else {
+      builder.CreateCall(
+        state.getOrCreateMemoryCopyFunc(curr->destMemory, curr->sourceMemory),
+        {dest, src, size});
+    }
+    return nullptr;
+  }
+
+  llvm::Value* emitMemoryFill(MemoryFill* curr) {
+    llvm::Value* dest = emit(curr->dest);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* size = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (state.options.trapsNeverHappen) {
+      unsigned memIdx = state.memoryIndices.at(curr->memory);
+      llvm::Value* dstPtr = makeMemPtr(memIdx, dest, 0);
+      llvm::Value* byteVal = builder.CreateTrunc(val, builder.getInt8Ty());
+      builder.CreateMemSet(dstPtr, byteVal, size, llvm::Align(1));
+    } else {
+      builder.CreateCall(state.getOrCreateMemoryFillFunc(curr->memory),
+                         {dest, val, size});
+    }
+    return nullptr;
+  }
+
+  llvm::Value* emitMemoryInit(MemoryInit* curr) {
+    llvm::Value* dest = emit(curr->dest);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* offset = emit(curr->offset);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* size = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    builder.CreateCall(
+      state.getOrCreateMemoryInitFunc(curr->memory, curr->segment),
+      {dest, offset, size});
+    return nullptr;
+  }
+
+  llvm::Value* emitDataDrop(DataDrop* curr) {
+    builder.CreateCall(state.getOrCreateDataDropFunc(curr->segment));
+    return nullptr;
+  }
+
+  llvm::Value* emitCall(Call* curr) {
+    std::vector<llvm::Value*> args;
+    args.reserve(curr->operands.size());
+    for (auto* op : curr->operands) {
+      llvm::Value* v = emit(op);
+      if (isTerminated()) {
+        return nullptr;
+      }
+      args.push_back(v);
+    }
+    auto* callee = state.getOrCreateCallFunc(curr->target, curr->isReturn);
+    auto* callInst = builder.CreateCall(callee, args);
+    if (curr->isReturn) {
+      builder.CreateUnreachable();
+      return nullptr;
+    }
+    return curr->type == Type::none ? nullptr : static_cast<llvm::Value*>(callInst);
+  }
+
+  llvm::Value* emitCallIndirect(CallIndirect* curr) {
+    // Wasm evaluation order: operands first, then table index target.
+    std::vector<llvm::Value*> args;
+    args.reserve(curr->operands.size() + 1);
+    for (auto* op : curr->operands) {
+      llvm::Value* v = emit(op);
+      if (isTerminated()) {
+        return nullptr;
+      }
+      args.push_back(v);
+    }
+    llvm::Value* targetIdx = emit(curr->target);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    args.push_back(targetIdx);
+    auto* callee = state.getOrCreateCallIndirectFunc(
+      curr->table, curr->heapType, curr->isReturn);
+    auto* callInst = builder.CreateCall(callee, args);
+    if (curr->isReturn) {
+      builder.CreateUnreachable();
+      return nullptr;
+    }
+    return curr->type == Type::none ? nullptr : static_cast<llvm::Value*>(callInst);
   }
 
   llvm::Value* emitBlock(Block* curr) {
@@ -493,7 +894,6 @@ struct Lowerer {
   }
 
   llvm::Value* emitBreak(Break* curr) {
-    // Wasm evaluation order: value first, then condition.
     llvm::Value* val = curr->value ? emit(curr->value) : nullptr;
     if (isTerminated()) {
       return nullptr;
@@ -532,7 +932,6 @@ struct Lowerer {
   }
 
   llvm::Value* emitSwitch(Switch* curr) {
-    // Wasm evaluation order: value first, then condition.
     llvm::Value* val = curr->value ? emit(curr->value) : nullptr;
     if (isTerminated()) {
       return nullptr;
@@ -596,30 +995,10 @@ struct Lowerer {
   }
 
   llvm::Value* emitConst(Const* curr) {
-    const Literal& lit = curr->value;
-    if (lit.type == Type::i32) {
-      return builder.getInt32(static_cast<uint32_t>(lit.geti32()));
-    }
-    if (lit.type == Type::i64) {
-      return builder.getInt64(static_cast<uint64_t>(lit.geti64()));
-    }
-    if (lit.type == Type::f32) {
-      uint32_t bits = std::bit_cast<uint32_t>(lit.getf32());
-      return llvm::ConstantFP::get(
-        state.ctx,
-        llvm::APFloat(llvm::APFloat::IEEEsingle(), llvm::APInt(32, bits)));
-    }
-    if (lit.type == Type::f64) {
-      uint64_t bits = std::bit_cast<uint64_t>(lit.getf64());
-      return llvm::ConstantFP::get(
-        state.ctx,
-        llvm::APFloat(llvm::APFloat::IEEEdouble(), llvm::APInt(64, bits)));
-    }
-    WASM_UNREACHABLE("unexpected const type");
+    return state.makeLLVMConst(curr->value);
   }
 
   llvm::Value* emitSelect(Select* curr) {
-    // Wasm evaluation order: ifTrue, ifFalse, condition.
     llvm::Value* t = emit(curr->ifTrue);
     if (isTerminated()) {
       return nullptr;
@@ -783,7 +1162,7 @@ struct Lowerer {
         }
         return builder.CreateCall(state.getOrCreateTruncFunc(curr->op), {v});
       default:
-        WASM_UNREACHABLE("unexpected unary op in Phase 1");
+        WASM_UNREACHABLE("unexpected unary op in Phase 2");
     }
   }
 
@@ -849,21 +1228,19 @@ struct Lowerer {
       case RotRInt64:
         return builder.CreateIntrinsic(llvm::Intrinsic::fshr, {ty}, {l, l, r});
       case DivUInt32:
-      case DivUInt64: {
+      case DivUInt64:
         if (!state.options.trapsNeverHappen) {
           emitTrapIf(builder.CreateICmpEQ(r, llvm::ConstantInt::get(ty, 0)));
         }
         return builder.CreateUDiv(l, r);
-      }
       case RemUInt32:
-      case RemUInt64: {
+      case RemUInt64:
         if (!state.options.trapsNeverHappen) {
           emitTrapIf(builder.CreateICmpEQ(r, llvm::ConstantInt::get(ty, 0)));
         }
         return builder.CreateURem(l, r);
-      }
       case DivSInt32:
-      case DivSInt64: {
+      case DivSInt64:
         if (!state.options.trapsNeverHappen) {
           auto* zero = llvm::ConstantInt::get(ty, 0);
           auto* negOne = llvm::ConstantInt::getSigned(ty, -1);
@@ -875,7 +1252,6 @@ struct Lowerer {
           emitTrapIf(builder.CreateOr(isZero, isOverflow));
         }
         return builder.CreateSDiv(l, r);
-      }
       case RemSInt32:
       case RemSInt64: {
         auto* zero = llvm::ConstantInt::get(ty, 0);
@@ -884,9 +1260,8 @@ struct Lowerer {
         if (!state.options.trapsNeverHappen) {
           emitTrapIf(builder.CreateICmpEQ(r, zero));
         }
-        // In Wasm, INT_MIN % -1 == 0 (never traps), whereas LLVM srem has UB.
-        // Replacing rhs == -1 with 1 makes l % 1 == 0 for all l, even under TNH.
-        auto* safeR = builder.CreateSelect(builder.CreateICmpEQ(r, negOne), one, r);
+        auto* safeR =
+          builder.CreateSelect(builder.CreateICmpEQ(r, negOne), one, r);
         return builder.CreateSRem(l, safeR);
       }
       case EqInt32:
@@ -979,13 +1354,13 @@ struct Lowerer {
       case GeFloat64:
         return emitFCmp(llvm::FCmpInst::FCMP_OGE);
       default:
-        WASM_UNREACHABLE("unexpected binary op in Phase 1");
+        WASM_UNREACHABLE("unexpected binary op in Phase 2");
     }
   }
 
   void run() {
     state.llvmMod.setTargetTriple(llvm::Triple("wasm32-unknown-unknown"));
-    state.llvmMod.setDataLayout("e-m:e-p:32:32-i64:64-n32:64-S128");
+    state.llvmMod.setDataLayout(state.buildDataLayout());
 
     auto* func = state.wasmFunc;
     llvm::Type* retTy = state.toLLVMType(func->getResults());
@@ -1043,7 +1418,7 @@ struct Lowerer {
 } // namespace
 
 bool lowerBinaryenToLLVM(LLVMState& state) {
-  if (!canLowerFunction(state.wasmFunc)) {
+  if (!canLowerFunction(state)) {
     return false;
   }
   Lowerer lowerer(state);

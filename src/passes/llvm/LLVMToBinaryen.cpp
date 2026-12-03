@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -32,6 +33,8 @@
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
@@ -56,6 +59,38 @@ bool isSupportedScalarType(const llvm::Type* ty) {
   return false;
 }
 
+bool isSupportedMemLoadStoreType(const llvm::Type* ty) {
+  if (ty->isFloatTy() || ty->isDoubleTy()) {
+    return true;
+  }
+  if (auto* intTy = llvm::dyn_cast<llvm::IntegerType>(ty)) {
+    unsigned w = intTy->getBitWidth();
+    return w == 1 || w == 8 || w == 16 || w == 32 || w == 64;
+  }
+  return false;
+}
+
+unsigned memAccessBytes(const llvm::Type* ty) {
+  if (ty->isFloatTy()) {
+    return 4;
+  }
+  if (ty->isDoubleTy()) {
+    return 8;
+  }
+  unsigned w = ty->getIntegerBitWidth();
+  if (w <= 8) {
+    return 1;
+  }
+  if (w == 16) {
+    return 2;
+  }
+  if (w == 32) {
+    return 4;
+  }
+  assert(w == 64);
+  return 8;
+}
+
 // Allow literal {iN, i1} structs produced by *.with.overflow intrinsics.
 bool isSupportedOverflowStruct(const llvm::Type* ty) {
   auto* st = llvm::dyn_cast<llvm::StructType>(ty);
@@ -68,89 +103,10 @@ bool isSupportedOverflowStruct(const llvm::Type* ty) {
          e1->getBitWidth() == 1;
 }
 
-Type llvmScalarToWasmType(const llvm::Type* ty) {
-  if (ty->isVoidTy()) {
-    return Type::none;
-  }
-  if (ty->isFloatTy()) {
-    return Type::f32;
-  }
-  if (ty->isDoubleTy()) {
-    return Type::f64;
-  }
-  if (auto* intTy = llvm::dyn_cast<llvm::IntegerType>(ty)) {
-    return intTy->getBitWidth() <= 32 ? Type::i32 : Type::i64;
-  }
-  WASM_UNREACHABLE("unsupported LLVM type");
-}
-
-bool isSupportedIntrinsic(llvm::Intrinsic::ID id, const llvm::CallBase* call) {
-  switch (id) {
-    case llvm::Intrinsic::abs:
-    case llvm::Intrinsic::smin:
-    case llvm::Intrinsic::smax:
-    case llvm::Intrinsic::umin:
-    case llvm::Intrinsic::umax:
-    case llvm::Intrinsic::fshl:
-    case llvm::Intrinsic::fshr:
-    case llvm::Intrinsic::ctlz:
-    case llvm::Intrinsic::cttz:
-    case llvm::Intrinsic::ctpop:
-    case llvm::Intrinsic::bswap:
-    case llvm::Intrinsic::bitreverse:
-    case llvm::Intrinsic::scmp:
-    case llvm::Intrinsic::ucmp:
-    case llvm::Intrinsic::uadd_sat:
-    case llvm::Intrinsic::sadd_sat:
-    case llvm::Intrinsic::usub_sat:
-    case llvm::Intrinsic::ssub_sat:
-    case llvm::Intrinsic::ushl_sat:
-    case llvm::Intrinsic::sshl_sat:
-    case llvm::Intrinsic::minimum:
-    case llvm::Intrinsic::maximum:
-    case llvm::Intrinsic::minnum:
-    case llvm::Intrinsic::maxnum:
-    case llvm::Intrinsic::minimumnum:
-    case llvm::Intrinsic::maximumnum:
-    case llvm::Intrinsic::fabs:
-    case llvm::Intrinsic::copysign:
-    case llvm::Intrinsic::ceil:
-    case llvm::Intrinsic::floor:
-    case llvm::Intrinsic::trunc:
-    case llvm::Intrinsic::roundeven:
-    case llvm::Intrinsic::sqrt:
-    case llvm::Intrinsic::fptosi_sat:
-    case llvm::Intrinsic::fptoui_sat:
-    case llvm::Intrinsic::fmuladd:
-      return isSupportedScalarType(call->getType());
-    case llvm::Intrinsic::uadd_with_overflow:
-    case llvm::Intrinsic::sadd_with_overflow:
-    case llvm::Intrinsic::usub_with_overflow:
-    case llvm::Intrinsic::ssub_with_overflow:
-    case llvm::Intrinsic::umul_with_overflow:
-    case llvm::Intrinsic::smul_with_overflow:
-      return isSupportedOverflowStruct(call->getType());
-    case llvm::Intrinsic::assume:
-    case llvm::Intrinsic::expect:
-    case llvm::Intrinsic::expect_with_probability:
-    case llvm::Intrinsic::is_constant:
-    case llvm::Intrinsic::lifetime_start:
-    case llvm::Intrinsic::lifetime_end:
-    case llvm::Intrinsic::experimental_noalias_scope_decl:
-    case llvm::Intrinsic::trap:
-    case llvm::Intrinsic::dbg_declare:
-    case llvm::Intrinsic::dbg_value:
-    case llvm::Intrinsic::dbg_label:
-    case llvm::Intrinsic::dbg_assign:
-      return true;
-    default:
-      return false;
-  }
-}
-
 struct Lifter {
   LLVMState& state;
   Builder builder;
+  const llvm::DataLayout& dl;
   std::vector<Type> newVars;
   Index numParams;
 
@@ -158,7 +114,7 @@ struct Lifter {
   std::vector<const llvm::BasicBlock*> rpoBlocks;
   std::unordered_map<const llvm::BasicBlock*, CFG::Block*> cfgBlocks;
 
-  // Mapping from LLVM SSA scalar value -> Wasm local index.
+  // Mapping from LLVM SSA value -> Wasm local index.
   std::unordered_map<const llvm::Value*, Index> valueLocals;
   // Mapping from {iN, i1} overflow struct instruction -> (valLocal, flagLocal).
   std::unordered_map<const llvm::Value*, std::pair<Index, Index>> structLocals;
@@ -166,9 +122,12 @@ struct Lifter {
   // sole user instead of being spilled to a local.
   std::unordered_set<const llvm::Instruction*> inlinedInsts;
   std::unordered_map<const llvm::Instruction*, Expression*> inlinedExprs;
+  // @__byn.check_mem calls covered by a matching Load/Store in the same block.
+  std::unordered_set<const llvm::CallInst*> elidedCheckMems;
 
   Lifter(LLVMState& state)
     : state(state), builder(*state.wasmModule),
+      dl(state.llvmMod.getDataLayout()),
       numParams(state.wasmFunc->getNumParams()) {}
 
   Index allocLocal(Type ty) {
@@ -177,12 +136,171 @@ struct Lifter {
     return idx;
   }
 
+  bool isSupportedLinearMemPtr(const llvm::Type* ty) const {
+    auto* ptrTy = llvm::dyn_cast<llvm::PointerType>(ty);
+    if (!ptrTy) {
+      return false;
+    }
+    unsigned as = ptrTy->getAddressSpace();
+    return isLinearMemAddrSpace(as) && linearMemIndex(as) < state.memories.size();
+  }
+
+  bool isSupportedValueType(const llvm::Type* ty) const {
+    return isSupportedScalarType(ty) || isSupportedLinearMemPtr(ty);
+  }
+
+  Type llvmValToWasmType(const llvm::Type* ty) const {
+    if (ty->isVoidTy()) {
+      return Type::none;
+    }
+    if (ty->isFloatTy()) {
+      return Type::f32;
+    }
+    if (ty->isDoubleTy()) {
+      return Type::f64;
+    }
+    if (auto* intTy = llvm::dyn_cast<llvm::IntegerType>(ty)) {
+      return intTy->getBitWidth() <= 32 ? Type::i32 : Type::i64;
+    }
+    if (auto* ptrTy = llvm::dyn_cast<llvm::PointerType>(ty)) {
+      unsigned as = ptrTy->getAddressSpace();
+      if (isLinearMemAddrSpace(as)) {
+        return state.memories[linearMemIndex(as)]->is64() ? Type::i64
+                                                          : Type::i32;
+      }
+    }
+    WASM_UNREACHABLE("unsupported LLVM type");
+  }
+
+  unsigned llvmIntOrPtrWidth(const llvm::Type* ty) const {
+    if (auto* intTy = llvm::dyn_cast<llvm::IntegerType>(ty)) {
+      return intTy->getBitWidth();
+    }
+    if (auto* ptrTy = llvm::dyn_cast<llvm::PointerType>(ty)) {
+      unsigned as = ptrTy->getAddressSpace();
+      assert(isLinearMemAddrSpace(as));
+      return state.memories[linearMemIndex(as)]->is64() ? 64 : 32;
+    }
+    WASM_UNREACHABLE("expected int or linear mem pointer type");
+  }
+
+  bool isSupportedIntrinsic(llvm::Intrinsic::ID id,
+                            const llvm::CallBase* call) const {
+    switch (id) {
+      case llvm::Intrinsic::abs:
+      case llvm::Intrinsic::smin:
+      case llvm::Intrinsic::smax:
+      case llvm::Intrinsic::umin:
+      case llvm::Intrinsic::umax:
+      case llvm::Intrinsic::fshl:
+      case llvm::Intrinsic::fshr:
+      case llvm::Intrinsic::ctlz:
+      case llvm::Intrinsic::cttz:
+      case llvm::Intrinsic::ctpop:
+      case llvm::Intrinsic::bswap:
+      case llvm::Intrinsic::bitreverse:
+      case llvm::Intrinsic::scmp:
+      case llvm::Intrinsic::ucmp:
+      case llvm::Intrinsic::uadd_sat:
+      case llvm::Intrinsic::sadd_sat:
+      case llvm::Intrinsic::usub_sat:
+      case llvm::Intrinsic::ssub_sat:
+      case llvm::Intrinsic::ushl_sat:
+      case llvm::Intrinsic::sshl_sat:
+      case llvm::Intrinsic::minimum:
+      case llvm::Intrinsic::maximum:
+      case llvm::Intrinsic::minnum:
+      case llvm::Intrinsic::maxnum:
+      case llvm::Intrinsic::minimumnum:
+      case llvm::Intrinsic::maximumnum:
+      case llvm::Intrinsic::fabs:
+      case llvm::Intrinsic::copysign:
+      case llvm::Intrinsic::ceil:
+      case llvm::Intrinsic::floor:
+      case llvm::Intrinsic::trunc:
+      case llvm::Intrinsic::roundeven:
+      case llvm::Intrinsic::sqrt:
+      case llvm::Intrinsic::fptosi_sat:
+      case llvm::Intrinsic::fptoui_sat:
+      case llvm::Intrinsic::fmuladd:
+        return isSupportedScalarType(call->getType());
+      case llvm::Intrinsic::uadd_with_overflow:
+      case llvm::Intrinsic::sadd_with_overflow:
+      case llvm::Intrinsic::usub_with_overflow:
+      case llvm::Intrinsic::ssub_with_overflow:
+      case llvm::Intrinsic::umul_with_overflow:
+      case llvm::Intrinsic::smul_with_overflow:
+        return isSupportedOverflowStruct(call->getType());
+      case llvm::Intrinsic::memcpy:
+      case llvm::Intrinsic::memmove: {
+        if (!state.wasmModule->features.hasBulkMemory()) {
+          return false;
+        }
+        auto* mi = llvm::cast<llvm::MemTransferInst>(call);
+        return !mi->isVolatile() &&
+               isSupportedLinearMemPtr(mi->getRawDest()->getType()) &&
+               isSupportedLinearMemPtr(mi->getRawSource()->getType()) &&
+               isSupportedScalarType(mi->getLength()->getType());
+      }
+      case llvm::Intrinsic::memset: {
+        if (!state.wasmModule->features.hasBulkMemory()) {
+          return false;
+        }
+        auto* ms = llvm::cast<llvm::MemSetInst>(call);
+        return !ms->isVolatile() &&
+               isSupportedLinearMemPtr(ms->getRawDest()->getType()) &&
+               isSupportedScalarType(ms->getLength()->getType());
+      }
+      case llvm::Intrinsic::assume:
+      case llvm::Intrinsic::expect:
+      case llvm::Intrinsic::expect_with_probability:
+      case llvm::Intrinsic::is_constant:
+      case llvm::Intrinsic::lifetime_start:
+      case llvm::Intrinsic::lifetime_end:
+      case llvm::Intrinsic::experimental_noalias_scope_decl:
+      case llvm::Intrinsic::trap:
+      case llvm::Intrinsic::dbg_declare:
+      case llvm::Intrinsic::dbg_value:
+      case llvm::Intrinsic::dbg_label:
+      case llvm::Intrinsic::dbg_assign:
+        return true;
+      default:
+        return false;
+    }
+  }
+
   bool isValueSupported(const llvm::Value* v) const {
     if (llvm::isa<llvm::ConstantInt>(v) || llvm::isa<llvm::ConstantFP>(v) ||
         llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::Argument>(v) ||
         llvm::isa<llvm::Instruction>(v)) {
-      return isSupportedScalarType(v->getType()) ||
+      return isSupportedValueType(v->getType()) ||
              isSupportedOverflowStruct(v->getType());
+    }
+    if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(v)) {
+      return state.memGlobalToIdx.contains(gv) ||
+             state.globalVarToName.contains(gv);
+    }
+    if (auto* cpn = llvm::dyn_cast<llvm::ConstantPointerNull>(v)) {
+      return isSupportedLinearMemPtr(cpn->getType());
+    }
+    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
+      if (ce->getOpcode() == llvm::Instruction::GetElementPtr) {
+        if (!isSupportedLinearMemPtr(ce->getType())) {
+          return false;
+        }
+        for (const auto& op : ce->operands()) {
+          if (!isValueSupported(op.get())) {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (ce->getOpcode() == llvm::Instruction::BitCast ||
+          ce->getOpcode() == llvm::Instruction::PtrToInt ||
+          ce->getOpcode() == llvm::Instruction::IntToPtr) {
+        return isSupportedValueType(ce->getType()) &&
+               isValueSupported(ce->getOperand(0));
+      }
     }
     return false;
   }
@@ -201,8 +319,7 @@ struct Lifter {
 
     for (const auto* bb : rpoBlocks) {
       for (const auto& inst : *bb) {
-        // Check instruction type.
-        if (!isSupportedScalarType(inst.getType())) {
+        if (!isSupportedValueType(inst.getType())) {
           if (auto* call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
             if (!isSupportedOverflowStruct(call->getType())) {
               return false;
@@ -212,7 +329,6 @@ struct Lifter {
           }
         }
 
-        // Check opcode support.
         switch (inst.getOpcode()) {
           case llvm::Instruction::Ret:
           case llvm::Instruction::Br:
@@ -252,6 +368,71 @@ struct Lifter {
           case llvm::Instruction::Select:
           case llvm::Instruction::Freeze:
             break;
+          case llvm::Instruction::PtrToInt:
+            if (!isSupportedLinearMemPtr(inst.getOperand(0)->getType())) {
+              return false;
+            }
+            break;
+          case llvm::Instruction::IntToPtr:
+            if (!isSupportedLinearMemPtr(inst.getType())) {
+              return false;
+            }
+            break;
+          case llvm::Instruction::GetElementPtr:
+            if (!isSupportedLinearMemPtr(inst.getType())) {
+              return false;
+            }
+            break;
+          case llvm::Instruction::Load: {
+            auto* ld = llvm::cast<llvm::LoadInst>(&inst);
+            if (ld->isAtomic() || ld->isVolatile()) {
+              return false;
+            }
+            const llvm::Value* ptr = ld->getPointerOperand();
+            unsigned as = ld->getPointerAddressSpace();
+            if (as == kGlobalAddrSpace) {
+              auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(ptr);
+              if (!gv || !state.globalVarToName.contains(gv)) {
+                return false;
+              }
+              auto* g = state.wasmModule->getGlobal(state.globalVarToName.at(gv));
+              if (ld->getType() != state.toLLVMType(g->type)) {
+                return false;
+              }
+            } else if (isSupportedLinearMemPtr(ptr->getType())) {
+              if (!isSupportedMemLoadStoreType(ld->getType())) {
+                return false;
+              }
+            } else {
+              return false;
+            }
+            break;
+          }
+          case llvm::Instruction::Store: {
+            auto* st = llvm::cast<llvm::StoreInst>(&inst);
+            if (st->isAtomic() || st->isVolatile()) {
+              return false;
+            }
+            const llvm::Value* ptr = st->getPointerOperand();
+            unsigned as = st->getPointerAddressSpace();
+            if (as == kGlobalAddrSpace) {
+              auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(ptr);
+              if (!gv || !state.globalVarToName.contains(gv)) {
+                return false;
+              }
+              auto* g = state.wasmModule->getGlobal(state.globalVarToName.at(gv));
+              if (st->getValueOperand()->getType() != state.toLLVMType(g->type)) {
+                return false;
+              }
+            } else if (isSupportedLinearMemPtr(ptr->getType())) {
+              if (!isSupportedMemLoadStoreType(st->getValueOperand()->getType())) {
+                return false;
+              }
+            } else {
+              return false;
+            }
+            break;
+          }
           case llvm::Instruction::ExtractValue: {
             auto* ev = llvm::cast<llvm::ExtractValueInst>(&inst);
             if (!isSupportedOverflowStruct(ev->getAggregateOperand()->getType()) ||
@@ -266,7 +447,14 @@ struct Lifter {
             if (!callee) {
               return false;
             }
-            if (state.opaqueOps.contains(callee)) {
+            if (auto it = state.opaqueOps.find(callee);
+                it != state.opaqueOps.end()) {
+              if (it->second.kind == OpaqueOpKind::CheckMem) {
+                if (!llvm::isa<llvm::ConstantInt>(call->getArgOperand(1)) ||
+                    !llvm::isa<llvm::ConstantInt>(call->getArgOperand(2))) {
+                  return false;
+                }
+              }
               break;
             }
             if (auto id = callee->getIntrinsicID();
@@ -280,11 +468,21 @@ struct Lifter {
             return false;
         }
 
-        // Check operands (skip basic block & callee & metadata operands).
+        // Check operands (skip basic block, callee, metadata, and direct global
+        // variable operands already validated above).
         for (const auto& op : inst.operands()) {
           const llvm::Value* v = op.get();
           if (llvm::isa<llvm::BasicBlock>(v) || llvm::isa<llvm::Function>(v) ||
               llvm::isa<llvm::MetadataAsValue>(v)) {
+            continue;
+          }
+          // Disallow ptr addrspace(9) anywhere except direct Load/Store ptr.
+          if (auto* pt = llvm::dyn_cast<llvm::PointerType>(v->getType());
+              pt && pt->getAddressSpace() == kGlobalAddrSpace) {
+            if (!llvm::isa<llvm::LoadInst>(&inst) &&
+                !llvm::isa<llvm::StoreInst>(&inst)) {
+              return false;
+            }
             continue;
           }
           if (!isValueSupported(v)) {
@@ -343,6 +541,160 @@ struct Lifter {
       builder.makeConst(Literal(shift)));
   }
 
+  Expression* adjustIntCarrier(Expression* expr,
+                               unsigned srcWidth,
+                               unsigned dstWidth) {
+    bool src64 = srcWidth > 32;
+    bool dst64 = dstWidth > 32;
+    if (src64 && !dst64) {
+      expr = builder.makeUnary(WrapInt64, expr);
+    } else if (!src64 && dst64) {
+      expr = builder.makeUnary(ExtendUInt32, expr);
+    }
+    return maskToWidth(expr, dstWidth);
+  }
+
+  // ---- GEP & Linear Memory Pointer Helpers ----
+
+  Expression* lowerGEPOffset(const llvm::GEPOperator* gep) {
+    unsigned as = gep->getPointerAddressSpace();
+    unsigned memIdx = linearMemIndex(as);
+    bool is64 = state.memories[memIdx]->is64();
+    unsigned ptrW = is64 ? 64 : 32;
+
+    const llvm::Value* basePtr = gep->getPointerOperand();
+    Expression* acc = nullptr;
+    if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(basePtr);
+        !gv || !state.memGlobalToIdx.contains(gv)) {
+      if (!llvm::isa<llvm::ConstantPointerNull>(basePtr)) {
+        acc = getVal(basePtr);
+      }
+    }
+
+    int64_t constOff = 0;
+    auto gti = llvm::gep_type_begin(gep);
+    auto gte = llvm::gep_type_end(gep);
+    for (unsigned opIdx = 1; gti != gte; ++gti, ++opIdx) {
+      const llvm::Value* idxVal = gep->getOperand(opIdx);
+      if (auto* st = gti.getStructTypeOrNull()) {
+        unsigned field = static_cast<unsigned>(
+          llvm::cast<llvm::ConstantInt>(idxVal)->getZExtValue());
+        constOff +=
+          static_cast<int64_t>(dl.getStructLayout(st)->getElementOffset(field));
+      } else {
+        int64_t elemSize =
+          static_cast<int64_t>(dl.getTypeAllocSize(gti.getIndexedType()));
+        if (elemSize == 0) {
+          continue;
+        }
+        if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idxVal)) {
+          constOff += ci->getSExtValue() * elemSize;
+        } else {
+          unsigned idxW = idxVal->getType()->getIntegerBitWidth();
+          Expression* idxExpr = getVal(idxVal);
+          if (idxW < ptrW) {
+            idxExpr = signExtendFromWidth(idxExpr, idxW);
+            if (idxW <= 32 && ptrW > 32) {
+              idxExpr = builder.makeUnary(ExtendSInt32, idxExpr);
+            }
+          } else if (idxW > ptrW) {
+            idxExpr = adjustIntCarrier(idxExpr, idxW, ptrW);
+          }
+          Expression* term =
+            elemSize == 1
+              ? idxExpr
+              : static_cast<Expression*>(builder.makeBinary(
+                  is64 ? MulInt64 : MulInt32,
+                  idxExpr,
+                  makeIntConst(ptrW, static_cast<uint64_t>(elemSize))));
+          acc = acc ? static_cast<Expression*>(
+                        builder.makeBinary(is64 ? AddInt64 : AddInt32, acc, term))
+                    : term;
+        }
+      }
+    }
+
+    if (constOff != 0) {
+      Expression* offConst =
+        makeIntConst(ptrW, static_cast<uint64_t>(constOff));
+      acc = acc ? static_cast<Expression*>(
+                    builder.makeBinary(is64 ? AddInt64 : AddInt32, acc, offConst))
+                : offConst;
+    }
+    return acc ? acc : makeIntConst(ptrW, 0);
+  }
+
+  // Decomposes a linear-memory pointer into (baseVal, constOffset) where
+  // constOffset >= 0 was added via non-unsigned-wrapping GEPs/adds.
+  struct DecomposedPtr {
+    const llvm::Value* baseVal = nullptr; // nullptr means constant 0 base
+    uint64_t constOffset = 0;
+  };
+
+  DecomposedPtr decomposeMemPtr(const llvm::Value* ptrVal,
+                                unsigned memIdx) const {
+    Memory* mem = state.memories[memIdx];
+    bool is64 = mem->is64();
+    uint64_t maxOff = is64 ? std::numeric_limits<uint64_t>::max()
+                           : uint64_t(std::numeric_limits<uint32_t>::max());
+
+    uint64_t totalOff = 0;
+    const llvm::Value* cur = ptrVal;
+    while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+      if (!gep->hasNoUnsignedWrap()) {
+        break;
+      }
+      // Case 1: constant-offset GEP (e.g. gep nuw i8, %base, 16)
+      llvm::APInt offAP(is64 ? 64 : 32, 0);
+      if (gep->accumulateConstantOffset(dl, offAP)) {
+        uint64_t c = offAP.getZExtValue();
+        if (c > maxOff - totalOff) {
+          break;
+        }
+        totalOff += c;
+        cur = gep->getPointerOperand();
+        continue;
+      }
+      // Case 2: gep nuw i8, @__byn.mem.m, %idx  (or %idx = add nuw %b, C)
+      if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(gep->getPointerOperand());
+          gv && state.memGlobalToIdx.contains(gv) &&
+          gep->getNumIndices() == 1 &&
+          gep->getSourceElementType()->isIntegerTy(8)) {
+        const llvm::Value* idx = gep->getOperand(1);
+        if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(idx);
+            bo && bo->getOpcode() == llvm::Instruction::Add &&
+            bo->hasNoUnsignedWrap()) {
+          if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+            uint64_t c = ci->getZExtValue();
+            const llvm::Value* innerBase = bo->getOperand(0);
+            bool innerInlined =
+              llvm::isa<llvm::Instruction>(innerBase) &&
+              inlinedInsts.contains(llvm::cast<llvm::Instruction>(innerBase));
+            if (c <= maxOff - totalOff && !innerInlined) {
+              return DecomposedPtr{innerBase, totalOff + c};
+            }
+          }
+        }
+        bool idxInlined =
+          llvm::isa<llvm::Instruction>(idx) &&
+          inlinedInsts.contains(llvm::cast<llvm::Instruction>(idx));
+        if (!idxInlined) {
+          return DecomposedPtr{idx, totalOff};
+        }
+      }
+      break;
+    }
+
+    if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(cur);
+        gv && state.memGlobalToIdx.contains(gv)) {
+      return DecomposedPtr{nullptr, totalOff};
+    }
+    if (llvm::isa<llvm::ConstantPointerNull>(cur)) {
+      return DecomposedPtr{nullptr, totalOff};
+    }
+    return DecomposedPtr{cur, totalOff};
+  }
+
   // ---- Value Reading ----
 
   Expression* getVal(const llvm::Value* v) {
@@ -360,8 +712,49 @@ struct Lifter {
       return builder.makeConst(Literal(bits).castToF64());
     }
     if (llvm::isa<llvm::UndefValue>(v)) {
-      Type wt = llvmScalarToWasmType(v->getType());
+      Type wt = llvmValToWasmType(v->getType());
       return builder.makeConst(Literal::makeZero(wt));
+    }
+    if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(v)) {
+      unsigned memIdx = state.memGlobalToIdx.at(gv);
+      return makeIntConst(state.memories[memIdx]->is64() ? 64 : 32, 0);
+    }
+    if (auto* cpn = llvm::dyn_cast<llvm::ConstantPointerNull>(v)) {
+      unsigned memIdx = linearMemIndex(cpn->getType()->getAddressSpace());
+      return makeIntConst(state.memories[memIdx]->is64() ? 64 : 32, 0);
+    }
+    if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
+      if (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ce)) {
+        return lowerGEPOffset(gep);
+      }
+      if (ce->getOpcode() == llvm::Instruction::BitCast) {
+        auto* srcTy = ce->getOperand(0)->getType();
+        auto* dstTy = ce->getType();
+        Expression* inner = getVal(ce->getOperand(0));
+        if (srcTy == dstTy ||
+            (isSupportedLinearMemPtr(srcTy) && isSupportedLinearMemPtr(dstTy))) {
+          return inner;
+        }
+        if (srcTy->isFloatTy() && dstTy->isIntegerTy(32)) {
+          return builder.makeUnary(ReinterpretFloat32, inner);
+        }
+        if (srcTy->isDoubleTy() && dstTy->isIntegerTy(64)) {
+          return builder.makeUnary(ReinterpretFloat64, inner);
+        }
+        if (srcTy->isIntegerTy(32) && dstTy->isFloatTy()) {
+          return builder.makeUnary(ReinterpretInt32, inner);
+        }
+        if (srcTy->isIntegerTy(64) && dstTy->isDoubleTy()) {
+          return builder.makeUnary(ReinterpretInt64, inner);
+        }
+      }
+      if (ce->getOpcode() == llvm::Instruction::PtrToInt ||
+          ce->getOpcode() == llvm::Instruction::IntToPtr) {
+        return adjustIntCarrier(getVal(ce->getOperand(0)),
+                                llvmIntOrPtrWidth(ce->getOperand(0)->getType()),
+                                llvmIntOrPtrWidth(ce->getType()));
+      }
+      WASM_UNREACHABLE("unexpected ConstantExpr");
     }
     if (auto* arg = llvm::dyn_cast<llvm::Argument>(v)) {
       Index idx = arg->getArgNo();
@@ -375,11 +768,9 @@ struct Lifter {
       }
     }
     Index loc = valueLocals.at(v);
-    return builder.makeLocalGet(loc, llvmScalarToWasmType(v->getType()));
+    return builder.makeLocalGet(loc, llvmValToWasmType(v->getType()));
   }
 
-  // Materialize an expression into a fresh local when we need to use it multiple
-  // times without re-evaluating it.
   Index materialize(Expression* expr, Type ty, Block* targetBlock) {
     Index loc = allocLocal(ty);
     targetBlock->list.push_back(builder.makeLocalSet(loc, expr));
@@ -435,7 +826,6 @@ struct Lifter {
           outBlock);
         outBlock->list.push_back(builder.makeLocalSet(
           valLoc, maskToWidth(builder.makeLocalGet(sLoc, wt), width)));
-        // Overflow iff ((s ^ sa) & (s ^ sb)) <s 0.
         Expression* x1 = builder.makeBinary(is64 ? XorInt64 : XorInt32,
                                             builder.makeLocalGet(sLoc, wt),
                                             builder.makeLocalGet(saLoc, wt));
@@ -462,7 +852,6 @@ struct Lifter {
           outBlock);
         outBlock->list.push_back(builder.makeLocalSet(
           valLoc, maskToWidth(builder.makeLocalGet(dLoc, wt), width)));
-        // Overflow iff ((sa ^ sb) & (sa ^ d)) <s 0.
         Expression* x1 = builder.makeBinary(is64 ? XorInt64 : XorInt32,
                                             builder.makeLocalGet(saLoc, wt),
                                             builder.makeLocalGet(sbLoc, wt));
@@ -500,9 +889,6 @@ struct Lifter {
             builder.makeBinary(MulInt64, getA(), getB()), Type::i64, outBlock);
           outBlock->list.push_back(builder.makeLocalSet(
             valLoc, maskToWidth(builder.makeLocalGet(p64Loc, Type::i64), width)));
-          // Branchless 64-bit unsigned mul overflow check:
-          // safeB = (b == 0) ? 1 : b;
-          // ov64 = (b != 0) && (udiv(p64, safeB) != a);
           Expression* bIsZero = builder.makeUnary(EqZInt64, getB());
           Expression* safeB = builder.makeSelect(
             bIsZero, builder.makeConst(Literal(uint64_t(1))), getB());
@@ -683,6 +1069,103 @@ struct Lifter {
     }
   }
 
+  Expression* lowerOpaqueCall(const llvm::CallInst* call,
+                              const OpaqueOpInfo& info) {
+    switch (info.kind) {
+      case OpaqueOpKind::Trap:
+        return builder.makeUnreachable();
+      case OpaqueOpKind::TruncS32F32:
+      case OpaqueOpKind::TruncU32F32:
+      case OpaqueOpKind::TruncS32F64:
+      case OpaqueOpKind::TruncU32F64:
+      case OpaqueOpKind::TruncS64F32:
+      case OpaqueOpKind::TruncU64F32:
+      case OpaqueOpKind::TruncS64F64:
+      case OpaqueOpKind::TruncU64F64:
+        return builder.makeUnary(info.unaryOp, getVal(call->getArgOperand(0)));
+      case OpaqueOpKind::CheckMem: {
+        if (elidedCheckMems.contains(call)) {
+          return nullptr;
+        }
+        uint64_t offset =
+          llvm::cast<llvm::ConstantInt>(call->getArgOperand(1))->getZExtValue();
+        uint32_t bytes = static_cast<uint32_t>(
+          llvm::cast<llvm::ConstantInt>(call->getArgOperand(2))->getZExtValue());
+        if (bytes == 0) {
+          return nullptr;
+        }
+        if (!info.is64 && offset + uint64_t(bytes) > 0x100000000ULL) {
+          return builder.makeUnreachable();
+        }
+        if (info.is64 &&
+            offset > std::numeric_limits<uint64_t>::max() - (bytes - 1)) {
+          return builder.makeUnreachable();
+        }
+        // Orphaned bounds check (load/store was eliminated by LLVM): emit a
+        // 1-byte load at offset + bytes - 1 to preserve the exact trap condition.
+        return builder.makeDrop(
+          builder.makeLoad(1,
+                           /*signed_=*/false,
+                           Address(offset + bytes - 1),
+                           /*align=*/1,
+                           getVal(call->getArgOperand(0)),
+                           Type::i32,
+                           info.name));
+      }
+      case OpaqueOpKind::MemorySize:
+        return builder.makeMemorySize(info.name);
+      case OpaqueOpKind::MemoryGrow:
+        return builder.makeMemoryGrow(getVal(call->getArgOperand(0)), info.name);
+      case OpaqueOpKind::MemoryCopy:
+        return builder.makeMemoryCopy(getVal(call->getArgOperand(0)),
+                                      getVal(call->getArgOperand(1)),
+                                      getVal(call->getArgOperand(2)),
+                                      info.name,
+                                      info.secondaryName);
+      case OpaqueOpKind::MemoryFill:
+        return builder.makeMemoryFill(getVal(call->getArgOperand(0)),
+                                      getVal(call->getArgOperand(1)),
+                                      getVal(call->getArgOperand(2)),
+                                      info.name);
+      case OpaqueOpKind::MemoryInit:
+        return builder.makeMemoryInit(info.secondaryName,
+                                      getVal(call->getArgOperand(0)),
+                                      getVal(call->getArgOperand(1)),
+                                      getVal(call->getArgOperand(2)),
+                                      info.name);
+      case OpaqueOpKind::DataDrop:
+        return builder.makeDataDrop(info.name);
+      case OpaqueOpKind::Call:
+      case OpaqueOpKind::ReturnCall: {
+        std::vector<Expression*> args;
+        args.reserve(call->arg_size());
+        for (const auto& arg : call->args()) {
+          args.push_back(getVal(arg.get()));
+        }
+        return builder.makeCall(
+          info.name, args, info.resultType, info.kind == OpaqueOpKind::ReturnCall);
+      }
+      case OpaqueOpKind::CallIndirect:
+      case OpaqueOpKind::ReturnCallIndirect: {
+        assert(call->arg_size() >= 1);
+        size_t numOperands = call->arg_size() - 1;
+        std::vector<Expression*> args;
+        args.reserve(numOperands);
+        for (size_t i = 0; i < numOperands; ++i) {
+          args.push_back(getVal(call->getArgOperand(i)));
+        }
+        Expression* targetIdx = getVal(call->getArgOperand(numOperands));
+        return builder.makeCallIndirect(
+          info.name,
+          targetIdx,
+          args,
+          info.heapType,
+          info.kind == OpaqueOpKind::ReturnCallIndirect);
+      }
+    }
+    WASM_UNREACHABLE("unexpected opaque op kind");
+  }
+
   Expression* lowerIntrinsic(const llvm::CallInst* call,
                              llvm::Intrinsic::ID id,
                              Block* outBlock) {
@@ -703,6 +1186,37 @@ struct Lifter {
         return getVal(call->getArgOperand(0));
       case llvm::Intrinsic::is_constant:
         return builder.makeConst(Literal(int32_t(0)));
+
+      case llvm::Intrinsic::memcpy:
+      case llvm::Intrinsic::memmove: {
+        auto* mi = llvm::cast<llvm::MemTransferInst>(call);
+        unsigned dstIdx =
+          linearMemIndex(mi->getRawDest()->getType()->getPointerAddressSpace());
+        unsigned srcIdx =
+          linearMemIndex(mi->getRawSource()->getType()->getPointerAddressSpace());
+        Memory* dm = state.memories[dstIdx];
+        Memory* sm = state.memories[srcIdx];
+        unsigned targetLenW = (dm->is64() && sm->is64()) ? 64 : 32;
+        Expression* len = adjustIntCarrier(
+          getVal(mi->getLength()),
+          mi->getLength()->getType()->getIntegerBitWidth(),
+          targetLenW);
+        return builder.makeMemoryCopy(
+          getVal(mi->getRawDest()), getVal(mi->getRawSource()), len, dm->name, sm->name);
+      }
+      case llvm::Intrinsic::memset: {
+        auto* ms = llvm::cast<llvm::MemSetInst>(call);
+        unsigned memIdx =
+          linearMemIndex(ms->getRawDest()->getType()->getPointerAddressSpace());
+        Memory* m = state.memories[memIdx];
+        unsigned targetLenW = m->is64() ? 64 : 32;
+        Expression* len = adjustIntCarrier(
+          getVal(ms->getLength()),
+          ms->getLength()->getType()->getIntegerBitWidth(),
+          targetLenW);
+        return builder.makeMemoryFill(
+          getVal(ms->getRawDest()), getVal(ms->getValue()), len, m->name);
+      }
 
       case llvm::Intrinsic::ctlz: {
         unsigned width = call->getType()->getIntegerBitWidth();
@@ -828,7 +1342,6 @@ struct Lifter {
         Index aLoc = materialize(getVal(opA), wt, outBlock);
         Index bLoc = materialize(getVal(opB), wt, outBlock);
         Expression* sExpr = getVal(opS);
-        // Reduce shift amount modulo bitwidth.
         if ((width & (width - 1)) == 0) {
           sExpr = builder.makeBinary(
             is64 ? AndInt64 : AndInt32, sExpr, makeIntConst(width, width - 1));
@@ -898,25 +1411,6 @@ struct Lifter {
                                byteAt(0x00FF0000u, 8, false),
                                byteAt(0xFF000000u, 24, false)));
         }
-        if (width == 64) {
-          Expression* acc = nullptr;
-          for (int i = 0; i < 8; ++i) {
-            uint64_t mask = uint64_t(0xFF) << (i * 8);
-            int shift = (7 - 2 * i) * 8;
-            Expression* part = builder.makeBinary(
-              AndInt64, getX(), builder.makeConst(Literal(mask)));
-            if (shift > 0) {
-              part = builder.makeBinary(
-                ShlInt64, part, builder.makeConst(Literal(uint64_t(shift))));
-            } else {
-              part = builder.makeBinary(
-                ShrUInt64, part, builder.makeConst(Literal(uint64_t(-shift))));
-            }
-            acc = acc ? builder.makeBinary(OrInt64, acc, part) : part;
-          }
-          return acc;
-        }
-        // Arbitrary multiple-of-16 width (rare, e.g. i48):
         unsigned bytes = width / 8;
         Expression* acc = nullptr;
         for (unsigned i = 0; i < bytes; ++i) {
@@ -1052,7 +1546,6 @@ struct Lifter {
                              builder.makeLocalGet(sLoc, wt)),
           width);
         Index resLoc = materialize(shifted, wt, outBlock);
-        // Check if shifting back reproduces the input.
         Expression* back = isSigned
                              ? builder.makeBinary(
                                  is64 ? ShrSInt64 : ShrSInt32,
@@ -1181,7 +1674,6 @@ struct Lifter {
         if (width == 32 || width == 64) {
           return res;
         }
-        // Clamp narrow saturating conversion.
         Type wt = dst64 ? Type::i64 : Type::i32;
         Index rLoc = materialize(res, wt, outBlock);
         auto getR = [&]() { return builder.makeLocalGet(rLoc, wt); };
@@ -1216,6 +1708,60 @@ struct Lifter {
 
   Expression* lowerInstruction(const llvm::Instruction& inst, Block* outBlock) {
     switch (inst.getOpcode()) {
+      case llvm::Instruction::GetElementPtr:
+        return lowerGEPOffset(llvm::cast<llvm::GEPOperator>(&inst));
+      case llvm::Instruction::PtrToInt:
+      case llvm::Instruction::IntToPtr:
+        return adjustIntCarrier(getVal(inst.getOperand(0)),
+                                llvmIntOrPtrWidth(inst.getOperand(0)->getType()),
+                                llvmIntOrPtrWidth(inst.getType()));
+      case llvm::Instruction::Load: {
+        auto* ld = llvm::cast<llvm::LoadInst>(&inst);
+        unsigned as = ld->getPointerAddressSpace();
+        if (as == kGlobalAddrSpace) {
+          auto* gv = llvm::cast<llvm::GlobalVariable>(ld->getPointerOperand());
+          Name gName = state.globalVarToName.at(gv);
+          return builder.makeGlobalGet(gName,
+                                       state.wasmModule->getGlobal(gName)->type);
+        }
+        unsigned memIdx = linearMemIndex(as);
+        Memory* mem = state.memories[memIdx];
+        auto dp = decomposeMemPtr(ld->getPointerOperand(), memIdx);
+        Expression* baseExpr =
+          dp.baseVal ? getVal(dp.baseVal)
+                     : makeIntConst(mem->is64() ? 64 : 32, 0);
+        unsigned bytes = memAccessBytes(ld->getType());
+        Type wasmTy = llvmValToWasmType(ld->getType());
+        Expression* res = builder.makeLoad(
+          bytes, /*signed_=*/false, Address(dp.constOffset), /*align=*/1,
+          baseExpr, wasmTy, mem->name);
+        if (ld->getType()->isIntegerTy(1)) {
+          res = builder.makeBinary(
+            AndInt32, res, builder.makeConst(Literal(int32_t(1))));
+        }
+        return res;
+      }
+      case llvm::Instruction::Store: {
+        auto* st = llvm::cast<llvm::StoreInst>(&inst);
+        unsigned as = st->getPointerAddressSpace();
+        if (as == kGlobalAddrSpace) {
+          auto* gv = llvm::cast<llvm::GlobalVariable>(st->getPointerOperand());
+          Name gName = state.globalVarToName.at(gv);
+          return builder.makeGlobalSet(gName, getVal(st->getValueOperand()));
+        }
+        unsigned memIdx = linearMemIndex(as);
+        Memory* mem = state.memories[memIdx];
+        auto dp = decomposeMemPtr(st->getPointerOperand(), memIdx);
+        Expression* baseExpr =
+          dp.baseVal ? getVal(dp.baseVal)
+                     : makeIntConst(mem->is64() ? 64 : 32, 0);
+        llvm::Type* valTy = st->getValueOperand()->getType();
+        unsigned bytes = memAccessBytes(valTy);
+        Type wasmValTy = llvmValToWasmType(valTy);
+        return builder.makeStore(
+          bytes, Address(dp.constOffset), /*align=*/1, baseExpr,
+          getVal(st->getValueOperand()), wasmValTy, mem->name);
+      }
       case llvm::Instruction::Add:
       case llvm::Instruction::Sub:
       case llvm::Instruction::Mul:
@@ -1374,7 +1920,8 @@ struct Lifter {
         auto* srcTy = inst.getOperand(0)->getType();
         auto* dstTy = inst.getType();
         Expression* v = getVal(inst.getOperand(0));
-        if (srcTy == dstTy) {
+        if (srcTy == dstTy ||
+            (isSupportedLinearMemPtr(srcTy) && isSupportedLinearMemPtr(dstTy))) {
           return v;
         }
         if (srcTy->isFloatTy() && dstTy->isIntegerTy(32)) {
@@ -1393,7 +1940,7 @@ struct Lifter {
       }
       case llvm::Instruction::ICmp: {
         auto* icmp = llvm::cast<llvm::ICmpInst>(&inst);
-        unsigned width = icmp->getOperand(0)->getType()->getIntegerBitWidth();
+        unsigned width = llvmIntOrPtrWidth(icmp->getOperand(0)->getType());
         bool is64 = width > 32;
         Expression* l = getVal(icmp->getOperand(0));
         Expression* r = getVal(icmp->getOperand(1));
@@ -1448,7 +1995,6 @@ struct Lifter {
                          outBlock);
       }
       case llvm::Instruction::Select: {
-        // Wasm select order: ifTrue, ifFalse, condition.
         Expression* t = getVal(inst.getOperand(1));
         Expression* f = getVal(inst.getOperand(2));
         Expression* c = getVal(inst.getOperand(0));
@@ -1461,22 +2007,119 @@ struct Lifter {
         auto [valLoc, flagLoc] = structLocals.at(ev->getAggregateOperand());
         unsigned idx = ev->getIndices()[0];
         Index loc = (idx == 0) ? valLoc : flagLoc;
-        return builder.makeLocalGet(loc, llvmScalarToWasmType(ev->getType()));
+        return builder.makeLocalGet(loc, llvmValToWasmType(ev->getType()));
       }
       case llvm::Instruction::Call: {
         auto* call = llvm::cast<llvm::CallInst>(&inst);
         auto* callee = call->getCalledFunction();
         if (auto it = state.opaqueOps.find(callee); it != state.opaqueOps.end()) {
-          const auto& info = it->second;
-          if (info.kind == OpaqueOpKind::Trap) {
-            return builder.makeUnreachable();
-          }
-          return builder.makeUnary(info.unaryOp, getVal(call->getArgOperand(0)));
+          return lowerOpaqueCall(call, it->second);
         }
         return lowerIntrinsic(call, callee->getIntrinsicID(), outBlock);
       }
       default:
         WASM_UNREACHABLE("unexpected instruction opcode");
+    }
+  }
+
+  // ---- Elide @__byn.check_mem Calls Covered by a Paired Load/Store ----
+
+  void computeElidedCheckMems(const llvm::BasicBlock* bb) {
+    for (auto it = bb->begin(), end = bb->end(); it != end; ++it) {
+      auto* call = llvm::dyn_cast<llvm::CallInst>(&*it);
+      if (!call) {
+        continue;
+      }
+      auto* callee = call->getCalledFunction();
+      auto opIt = state.opaqueOps.find(callee);
+      if (opIt == state.opaqueOps.end() ||
+          opIt->second.kind != OpaqueOpKind::CheckMem) {
+        continue;
+      }
+      unsigned checkMemIdx = opIt->second.memIdx;
+      const llvm::Value* checkBase = call->getArgOperand(0);
+      uint64_t checkOff =
+        llvm::cast<llvm::ConstantInt>(call->getArgOperand(1))->getZExtValue();
+      uint32_t checkBytes = static_cast<uint32_t>(
+        llvm::cast<llvm::ConstantInt>(call->getArgOperand(2))->getZExtValue());
+
+      uint64_t maxOff = state.memories[checkMemIdx]->is64()
+                          ? std::numeric_limits<uint64_t>::max()
+                          : uint64_t(std::numeric_limits<uint32_t>::max());
+
+      auto normalizeBaseOff = [&](const llvm::Value*& base, uint64_t& off) {
+        if (auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(base)) {
+          uint64_t c = ci->getZExtValue();
+          if (c <= maxOff - off) {
+            off += c;
+            base = nullptr;
+          }
+        }
+      };
+
+      // Normalize constant bases into offsets to match LLVM folding
+      // gep(gep(@__byn.mem, C1), C2) -> gep(@__byn.mem, C1 + C2).
+      normalizeBaseOff(checkBase, checkOff);
+
+      auto coversCheck = [&](DecomposedPtr dp, unsigned accessBytes) {
+        normalizeBaseOff(dp.baseVal, dp.constOffset);
+        if (dp.baseVal != checkBase) {
+          return false;
+        }
+        // In Wasm, effective address + access size is evaluated without wrap.
+        // If access end >= check end with the same base, the access traps in a
+        // superset of cases and executes immediately next with no intervening
+        // side effects, so the explicit check is redundant.
+        return (__uint128_t(dp.constOffset) + accessBytes) >=
+               (__uint128_t(checkOff) + checkBytes);
+      };
+
+      // Scan forward until the first potentially-trapping or side-effecting
+      // instruction. If that instruction is a Load/Store on the same memory
+      // and base covering the check's upper bound, Wasm checks bounds natively!
+      for (auto scan = std::next(it); scan != end; ++scan) {
+        const llvm::Instruction& other = *scan;
+        if (other.isTerminator()) {
+          break;
+        }
+        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&other)) {
+          if (isLinearMemAddrSpace(ld->getPointerAddressSpace()) &&
+              linearMemIndex(ld->getPointerAddressSpace()) == checkMemIdx) {
+            auto dp = decomposeMemPtr(ld->getPointerOperand(), checkMemIdx);
+            if (coversCheck(dp, memAccessBytes(ld->getType()))) {
+              elidedCheckMems.insert(call);
+            }
+            break;
+          }
+          // Global load cannot trap; keep scanning.
+          continue;
+        }
+        if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&other)) {
+          if (isLinearMemAddrSpace(st->getPointerAddressSpace()) &&
+              linearMemIndex(st->getPointerAddressSpace()) == checkMemIdx) {
+            auto dp = decomposeMemPtr(st->getPointerOperand(), checkMemIdx);
+            if (coversCheck(dp, memAccessBytes(st->getValueOperand()->getType()))) {
+              elidedCheckMems.insert(call);
+            }
+          }
+          break;
+        }
+        if (other.mayHaveSideEffects() || other.mayReadFromMemory()) {
+          break;
+        }
+        switch (other.getOpcode()) {
+          case llvm::Instruction::UDiv:
+          case llvm::Instruction::SDiv:
+          case llvm::Instruction::URem:
+          case llvm::Instruction::SRem:
+          case llvm::Instruction::FPToSI:
+          case llvm::Instruction::FPToUI:
+            goto stop_scan;
+          default:
+            break;
+        }
+      }
+    stop_scan:;
     }
   }
 
@@ -1487,8 +2130,6 @@ struct Lifter {
         inst.isTerminator() || llvm::isa<llvm::PHINode>(&inst)) {
       return false;
     }
-    // Avoid inlining instructions that may trap (div/rem/trapping fptoint)
-    // across other instructions.
     switch (inst.getOpcode()) {
       case llvm::Instruction::UDiv:
       case llvm::Instruction::SDiv:
@@ -1497,6 +2138,9 @@ struct Lifter {
       case llvm::Instruction::FPToSI:
       case llvm::Instruction::FPToUI:
       case llvm::Instruction::Call:
+      case llvm::Instruction::GetElementPtr:
+      case llvm::Instruction::Load:
+      case llvm::Instruction::Store:
         return false;
       default:
         return true;
@@ -1516,22 +2160,33 @@ struct Lifter {
       if (!user || user->getParent() != bb || llvm::isa<llvm::PHINode>(user)) {
         continue;
       }
-      // Do not inline into SwitchInst (condition may be materialized) or
-      // instructions whose lowering reads the operand multiple times.
-      if (llvm::isa<llvm::SwitchInst>(user)) {
+      if (llvm::isa<llvm::SwitchInst>(user) ||
+          llvm::isa<llvm::GetElementPtrInst>(user)) {
         continue;
       }
-      // Do not inline into Relooper branch condition (we materialize or keep
-      // simple LocalGet so Relooper can safely duplicate/negate it).
       if (auto* br = llvm::dyn_cast<llvm::BranchInst>(user);
           br && br->isConditional()) {
         continue;
+      }
+      // Do not inline an add nuw used by a GEP (decomposeMemPtr looks through it).
+      if (inst.getOpcode() == llvm::Instruction::Add) {
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+          (void)gep;
+          continue;
+        }
       }
       inlinedInsts.insert(&inst);
     }
   }
 
   // ---- PHI Parallel Copy Sequentialization ----
+
+  bool isConstantLike(const llvm::Value* v) const {
+    return llvm::isa<llvm::ConstantInt>(v) || llvm::isa<llvm::ConstantFP>(v) ||
+           llvm::isa<llvm::GlobalVariable>(v) ||
+           llvm::isa<llvm::ConstantPointerNull>(v) ||
+           llvm::isa<llvm::ConstantExpr>(v);
+  }
 
   Expression* emitEdgePhis(const llvm::BasicBlock* pred,
                            const llvm::BasicBlock* succ) {
@@ -1555,10 +2210,9 @@ struct Lifter {
         continue;
       }
       Index dstLoc = valueLocals.at(&phi);
-      Type ty = llvmScalarToWasmType(phi.getType());
+      Type ty = llvmValToWasmType(phi.getType());
 
-      if (llvm::isa<llvm::ConstantInt>(incoming) ||
-          llvm::isa<llvm::ConstantFP>(incoming)) {
+      if (isConstantLike(incoming)) {
         constCopies.push_back(ConstCopy{dstLoc, incoming, ty});
       } else {
         Index srcLoc;
@@ -1578,7 +2232,6 @@ struct Lifter {
     }
 
     auto* block = builder.makeBlock();
-    // Sequentialize register-to-register parallel copies first.
     while (!regCopies.empty()) {
       int readyIdx = -1;
       for (size_t i = 0; i < regCopies.size(); ++i) {
@@ -1600,7 +2253,6 @@ struct Lifter {
         block->list.push_back(
           builder.makeLocalSet(c.dst, builder.makeLocalGet(c.src, c.type)));
       } else {
-        // Pure cycle: break using a fresh temp local.
         auto c = regCopies.back();
         Index tmp = allocLocal(c.type);
         block->list.push_back(
@@ -1613,7 +2265,6 @@ struct Lifter {
       }
     }
 
-    // Emit constant copies after register copies so they cannot clobber sources.
     for (const auto& c : constCopies) {
       block->list.push_back(builder.makeLocalSet(c.dst, getVal(c.srcVal)));
     }
@@ -1646,7 +2297,6 @@ struct Lifter {
       return;
     }
 
-    // Small case set: emit a short if-else chain grouping cases per target.
     if (count <= 3) {
       std::map<const llvm::BasicBlock*, std::vector<uint64_t>> byTarget;
       for (size_t i = lo; i < hi; ++i) {
@@ -1671,7 +2321,6 @@ struct Lifter {
     uint64_t maxVal = cases[hi - 1].first;
     uint64_t span = maxVal - minVal;
 
-    // Dense cluster: shift by -minVal and use Relooper's br_table.
     if (span <= std::max<uint64_t>(2 * count, 32) && span < 4096) {
       Expression* shifted =
         minVal == 0
@@ -1679,8 +2328,6 @@ struct Lifter {
           : static_cast<Expression*>(builder.makeBinary(
               is64 ? SubInt64 : SubInt32, getCond(), makeIntConst(width, minVal)));
       if (is64) {
-        // Clamp out-of-range 64-bit values to (span + 1) so br_table hits
-        // default without false wraparound.
         Index diffLoc = allocLocal(Type::i64);
         auto* codeBlk = currCfg->Code->cast<Block>();
         codeBlk->list.push_back(builder.makeLocalSet(diffLoc, shifted));
@@ -1711,7 +2358,6 @@ struct Lifter {
       return;
     }
 
-    // Sparse range: binary split at midpoint.
     size_t mid = lo + count / 2;
     uint64_t pivot = cases[mid].first;
     CFG::Block* leftCfg = relooper.AddBlock(builder.makeBlock());
@@ -1735,9 +2381,9 @@ struct Lifter {
       return false;
     }
 
-    // Pre-allocate Wasm locals for every PHI node and non-inlined SSA value.
     for (const auto* bb : rpoBlocks) {
       computeInlinedInsts(bb);
+      computeElidedCheckMems(bb);
     }
     for (const auto* bb : rpoBlocks) {
       for (const auto& inst : *bb) {
@@ -1746,11 +2392,11 @@ struct Lifter {
         }
         if (isSupportedOverflowStruct(inst.getType())) {
           auto* st = llvm::cast<llvm::StructType>(inst.getType());
-          Index vLoc = allocLocal(llvmScalarToWasmType(st->getElementType(0)));
+          Index vLoc = allocLocal(llvmValToWasmType(st->getElementType(0)));
           Index fLoc = allocLocal(Type::i32);
           structLocals[&inst] = {vLoc, fLoc};
         } else {
-          valueLocals[&inst] = allocLocal(llvmScalarToWasmType(inst.getType()));
+          valueLocals[&inst] = allocLocal(llvmValToWasmType(inst.getType()));
         }
       }
     }
@@ -1761,7 +2407,6 @@ struct Lifter {
       cfgBlocks[bb] = relooper.AddBlock(builder.makeBlock());
     }
 
-    // Emit each basic block's instructions.
     for (const auto* bb : rpoBlocks) {
       CFG::Block* cfgBB = cfgBlocks.at(bb);
       Block* wasmBlk = cfgBB->Code->cast<Block>();
@@ -1772,7 +2417,6 @@ struct Lifter {
           continue;
         }
 
-        // Special case: {iN, i1} overflow intrinsic stores into pair of locals.
         if (isSupportedOverflowStruct(inst.getType())) {
           auto* call = llvm::cast<llvm::CallInst>(&inst);
           auto [vLoc, fLoc] = structLocals.at(&inst);
@@ -1809,7 +2453,6 @@ struct Lifter {
         }
       }
 
-      // Emit terminator.
       const llvm::Instruction* term = bb->getTerminator();
       if (wasmBlk->list.empty() ||
           wasmBlk->list.back()->type != Type::unreachable) {
@@ -1828,7 +2471,6 @@ struct Lifter {
           } else {
             const auto* trueBB = br->getSuccessor(0);
             const auto* falseBB = br->getSuccessor(1);
-            // Condition must be side-effect-free for Relooper.
             Expression* condExpr = getVal(br->getCondition());
             if (!condExpr->is<LocalGet>() && !condExpr->is<Const>()) {
               Index condLoc = materialize(condExpr, Type::i32, wasmBlk);
@@ -1866,7 +2508,6 @@ struct Lifter {
       wasmBlk->finalize();
     }
 
-    // Reloop and render!
     CFG::Block* entryCfg = cfgBlocks.at(&state.llvmFunc->getEntryBlock());
     relooper.Calculate(entryCfg);
 
@@ -1879,12 +2520,10 @@ struct Lifter {
         relooperBuilder.makeSequence(newBody, relooperBuilder.makeUnreachable());
     }
 
-    // Commit to wasmFunc.
     auto* func = state.wasmFunc;
     func->vars = std::move(newVars);
     func->body = newBody;
 
-    // Clear stale var names (keep param names) and stale annotations.
     std::unordered_map<Index, Name> keptNames;
     std::unordered_map<Name, Index> keptIndices;
     for (Index i = 0; i < numParams; ++i) {
