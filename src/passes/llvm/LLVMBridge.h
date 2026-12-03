@@ -33,6 +33,7 @@ namespace LLVMBridge {
 // Function-level annotations inferred from LLVM IR analysis.
 struct InferredAnnotations {
   bool removableIfUnused = false;
+  bool idempotent = false;
 };
 
 // Attempts to optimize |func| in |module| using LLVM 22.

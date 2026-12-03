@@ -539,6 +539,387 @@ bool inferRemovableIfUnused(const LLVMState& state,
   return hasReturn;
 }
 
+// Returns true if |t| cannot carry freshly-allocated GC object identity.
+bool isScalarNonIdentityType(Type t) {
+  if (t == Type::none) {
+    return true;
+  }
+  if (t.isTuple()) {
+    for (Type elem : t) {
+      if (!isScalarNonIdentityType(elem)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (t.isNumber()) {
+    return true;
+  }
+  if (t.isRef()) {
+    HeapType ht = t.getHeapType();
+    return ht.isFunction() || ht == HeapType::i31 || ht.isBottom();
+  }
+  return false;
+}
+
+bool isImmutableWasmGlobalLoad(const llvm::LoadInst* li,
+                               const LLVMState& state) {
+  if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(
+        li->getPointerOperand()->stripPointerCasts())) {
+    return gv->isConstant() && state.globalVarToName.contains(gv);
+  }
+  return false;
+}
+
+// Returns true if |root| is guaranteed not to be a freshly allocated object
+// created inside state.llvmFunc (every reachable leaf is either a non-identity
+// scalar/null/undef, an incoming argument, an immutable global, or an immutable
+// field/element/descriptor of such a pre-existing object).
+bool isNonGenerativeValue(const llvm::Value* root, const LLVMState& state) {
+  llvm::SmallPtrSet<const llvm::Value*, 16> visited;
+  llvm::SmallVector<const llvm::Value*, 16> worklist;
+  worklist.push_back(root);
+
+  while (!worklist.empty()) {
+    const llvm::Value* v = worklist.pop_back_val();
+    if (!visited.insert(v).second) {
+      continue;
+    }
+    if (auto* structTy = llvm::dyn_cast<llvm::StructType>(v->getType())) {
+      (void)structTy;
+      if (auto* iv = llvm::dyn_cast<llvm::InsertValueInst>(v)) {
+        worklist.push_back(iv->getAggregateOperand());
+        worklist.push_back(iv->getInsertedValueOperand());
+        continue;
+      }
+      if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+        for (const llvm::Value* inc : phi->incoming_values()) {
+          worklist.push_back(inc);
+        }
+        continue;
+      }
+      if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+        worklist.push_back(sel->getTrueValue());
+        worklist.push_back(sel->getFalseValue());
+        continue;
+      }
+      if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::ConstantAggregateZero>(v)) {
+        continue;
+      }
+      return false;
+    }
+    // Non-reference scalars/vectors cannot carry GC object identity.
+    auto* ptrTy = llvm::dyn_cast<llvm::PointerType>(v->getType());
+    if (!ptrTy || !isRefAddrSpace(ptrTy->getAddressSpace())) {
+      continue;
+    }
+    if (llvm::isa<llvm::ConstantPointerNull>(v) ||
+        llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::Argument>(v)) {
+      continue;
+    }
+    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+      for (const llvm::Value* inc : phi->incoming_values()) {
+        worklist.push_back(inc);
+      }
+    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+      worklist.push_back(sel->getTrueValue());
+      worklist.push_back(sel->getFalseValue());
+    } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(v)) {
+      worklist.push_back(bc->getOperand(0));
+    } else if (auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastInst>(v)) {
+      worklist.push_back(asc->getOperand(0));
+    } else if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(v)) {
+      worklist.push_back(fr->getOperand(0));
+    } else if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(v)) {
+      worklist.push_back(ev->getAggregateOperand());
+    } else if (auto* li = llvm::dyn_cast<llvm::LoadInst>(v)) {
+      if (!isImmutableWasmGlobalLoad(li, state)) {
+        return false;
+      }
+    } else if (auto* cb = llvm::dyn_cast<llvm::CallBase>(v)) {
+      const llvm::Function* callee = cb->getCalledFunction();
+      if (!callee) {
+        return false;
+      }
+      auto it = state.opaqueOps.find(callee);
+      if (it == state.opaqueOps.end()) {
+        return false;
+      }
+      const OpaqueOpInfo& info = it->second;
+      switch (info.kind) {
+        case OpaqueOpKind::RefFunc:
+        case OpaqueOpKind::RefI31:
+        case OpaqueOpKind::StringConst:
+          continue;
+        case OpaqueOpKind::RefAs:
+        case OpaqueOpKind::RefCast:
+        case OpaqueOpKind::RefGetDesc:
+          worklist.push_back(cb->getArgOperand(0));
+          continue;
+        case OpaqueOpKind::StructGet:
+          if (info.heapType.getStruct().fields[info.fieldIdx].mutable_ ==
+              Immutable) {
+            worklist.push_back(cb->getArgOperand(0));
+            continue;
+          }
+          return false;
+        case OpaqueOpKind::ArrayGet:
+          if (info.heapType.getArray().element.mutable_ == Immutable) {
+            worklist.push_back(cb->getArgOperand(0));
+            continue;
+          }
+          return false;
+        case OpaqueOpKind::Call: {
+          Function* targetFunc = state.wasmModule->getFunction(info.name);
+          if (targetFunc->funcAnnotations.idempotent) {
+            for (const llvm::Value* arg : cb->args()) {
+              worklist.push_back(arg);
+            }
+            continue;
+          }
+          return false;
+        }
+        default:
+          return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool isPureCallEffect(const EffectAnalyzer* eff, bool hasEH) {
+  if (!eff) {
+    return false;
+  }
+  return !eff->suspends && !(hasEH && eff->throws_) && !eff->mayNotReturn &&
+         !eff->writesGlobalState() && !eff->readsMutableGlobalState() &&
+         !eff->hasSynchronization() && !eff->accessesSharedGlobalState();
+}
+
+// Returns true if state.wasmFunc satisfies @binaryen.idempotent:
+//   * Depends solely on its parameters and immutable module state (no reads of
+//     mutable globals, linear memory, tables, passive segments, or mutable
+//     fields of caller-visible GC objects).
+//   * Performs no observable writes, throws, suspends, or synchronization
+//     (mutations are permitted only on fresh local allocations).
+//   * Never returns a freshly allocated GC object identity (non-generative).
+//   * Terminates on finite control flow and has at least one return.
+bool inferIdempotent(const LLVMState& state,
+                     llvm::FunctionAnalysisManager& fam) {
+  llvm::Function& F = *state.llvmFunc;
+  if (F.empty()) {
+    return false;
+  }
+
+  auto& DT = fam.getResult<llvm::DominatorTreeAnalysis>(F);
+  if (!hasFiniteControlFlow(F, DT, fam)) {
+    return false;
+  }
+
+  const bool hasEH = state.wasmModule->features.hasExceptionHandling();
+  const bool scalarResult =
+    isScalarNonIdentityType(state.wasmFunc->getResults());
+  bool hasReturn = false;
+
+  for (const llvm::BasicBlock& BB : F) {
+    if (!DT.isReachableFromEntry(&BB)) {
+      continue;
+    }
+    for (const llvm::Instruction& I : BB) {
+      if (auto* ri = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
+        hasReturn = true;
+        if (ri->getReturnValue() && !scalarResult &&
+            !isNonGenerativeValue(ri->getReturnValue(), state)) {
+          return false;
+        }
+        continue;
+      }
+      if (llvm::isa<llvm::BranchInst>(&I) || llvm::isa<llvm::SwitchInst>(&I) ||
+          llvm::isa<llvm::UnreachableInst>(&I)) {
+        continue;
+      }
+      if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        if (li->isAtomic() || li->isVolatile()) {
+          return false;
+        }
+        if (isImmutableWasmGlobalLoad(li, state) ||
+            isOnlyFreshLocalObject(
+              li->getPointerOperand(), state, /*allowNull=*/false)) {
+          continue;
+        }
+        return false;
+      }
+      if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        if (si->isAtomic() || si->isVolatile()) {
+          return false;
+        }
+        if (!isOnlyFreshLocalObject(
+              si->getPointerOperand(), state, /*allowNull=*/false)) {
+          return false;
+        }
+        continue;
+      }
+      if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        const llvm::Function* callee = cb->getCalledFunction();
+        if (!callee) {
+          return false;
+        }
+        if (callee->isIntrinsic()) {
+          if (llvm::isAssumeLikeIntrinsic(cb)) {
+            continue;
+          }
+          if (cb->doesNotAccessMemory() && cb->willReturn() &&
+              cb->doesNotThrow()) {
+            continue;
+          }
+          return false;
+        }
+        auto it = state.opaqueOps.find(callee);
+        if (it == state.opaqueOps.end()) {
+          return false;
+        }
+        const OpaqueOpInfo& info = it->second;
+        bool noSync = cb->hasFnAttr(llvm::Attribute::NoSync);
+        switch (info.kind) {
+          case OpaqueOpKind::Trap:
+            continue;
+          case OpaqueOpKind::Call: {
+            Function* targetFunc = state.wasmModule->getFunction(info.name);
+            if (isPureCallEffect(targetFunc->effects.get(), hasEH)) {
+              continue;
+            }
+            return false;
+          }
+          case OpaqueOpKind::CallIndirect:
+          case OpaqueOpKind::CallRef: {
+            auto itEff =
+              state.wasmModule->indirectCallEffects.find(info.heapType);
+            if (itEff != state.wasmModule->indirectCallEffects.end() &&
+                isPureCallEffect(itEff->second.get(), hasEH)) {
+              continue;
+            }
+            return false;
+          }
+          case OpaqueOpKind::StructNew:
+          case OpaqueOpKind::ArrayNew:
+          case OpaqueOpKind::ArrayNewFixed:
+            if (noSync) {
+              continue;
+            }
+            return false;
+          case OpaqueOpKind::StructSet:
+          case OpaqueOpKind::ArraySet:
+          case OpaqueOpKind::ArrayStore:
+          case OpaqueOpKind::ArrayFill:
+            if (noSync &&
+                isOnlyFreshLocalObject(
+                  cb->getArgOperand(0), state, /*allowNull=*/true)) {
+              continue;
+            }
+            return false;
+          case OpaqueOpKind::ArrayCopy:
+            if (noSync &&
+                isOnlyFreshLocalObject(
+                  cb->getArgOperand(0), state, /*allowNull=*/true) &&
+                (info.secondaryHeapType.getArray().element.mutable_ ==
+                   Immutable ||
+                 isOnlyFreshLocalObject(
+                   cb->getArgOperand(2), state, /*allowNull=*/true))) {
+              continue;
+            }
+            return false;
+          case OpaqueOpKind::StructGet:
+            if (noSync &&
+                (info.heapType.getStruct().fields[info.fieldIdx].mutable_ ==
+                   Immutable ||
+                 isOnlyFreshLocalObject(
+                   cb->getArgOperand(0), state, /*allowNull=*/true))) {
+              continue;
+            }
+            return false;
+          case OpaqueOpKind::ArrayGet:
+          case OpaqueOpKind::ArrayLoad:
+            if (noSync &&
+                (info.heapType.getArray().element.mutable_ == Immutable ||
+                 isOnlyFreshLocalObject(
+                   cb->getArgOperand(0), state, /*allowNull=*/true))) {
+              continue;
+            }
+            return false;
+          case OpaqueOpKind::ArrayLen:
+          case OpaqueOpKind::StringConst:
+          case OpaqueOpKind::StringMeasure:
+          case OpaqueOpKind::StringConcat:
+          case OpaqueOpKind::StringEq:
+          case OpaqueOpKind::StringTest:
+          case OpaqueOpKind::StringWTF16Get:
+          case OpaqueOpKind::StringSliceWTF:
+            if (noSync) {
+              continue;
+            }
+            return false;
+          case OpaqueOpKind::StringNew:
+            if (noSync &&
+                (info.stringNewOp == StringNewFromCodePoint ||
+                 isOnlyFreshLocalObject(
+                   cb->getArgOperand(0), state, /*allowNull=*/true))) {
+              continue;
+            }
+            return false;
+          case OpaqueOpKind::RefFunc:
+          case OpaqueOpKind::RefAs:
+          case OpaqueOpKind::RefI31:
+          case OpaqueOpKind::I31Get:
+          case OpaqueOpKind::RefTest:
+          case OpaqueOpKind::RefTestDescEq:
+          case OpaqueOpKind::RefCast:
+          case OpaqueOpKind::RefGetDesc:
+          case OpaqueOpKind::TruncS32F32:
+          case OpaqueOpKind::TruncU32F32:
+          case OpaqueOpKind::TruncS32F64:
+          case OpaqueOpKind::TruncU32F64:
+          case OpaqueOpKind::TruncS64F32:
+          case OpaqueOpKind::TruncU64F32:
+          case OpaqueOpKind::TruncS64F64:
+          case OpaqueOpKind::TruncU64F64:
+          case OpaqueOpKind::SIMDUnary:
+          case OpaqueOpKind::SIMDBinary:
+          case OpaqueOpKind::SIMDTernary:
+          case OpaqueOpKind::SIMDShift:
+          case OpaqueOpKind::SIMDExtract:
+          case OpaqueOpKind::SIMDReplace:
+          case OpaqueOpKind::WideIntAddSub:
+          case OpaqueOpKind::WideIntMul:
+            if (noSync && cb->doesNotAccessMemory()) {
+              continue;
+            }
+            return false;
+          default:
+            return false;
+        }
+      }
+      if (llvm::isa<llvm::BinaryOperator>(&I) ||
+          llvm::isa<llvm::UnaryOperator>(&I) ||
+          llvm::isa<llvm::CastInst>(&I) || llvm::isa<llvm::CmpInst>(&I) ||
+          llvm::isa<llvm::SelectInst>(&I) || llvm::isa<llvm::PHINode>(&I) ||
+          llvm::isa<llvm::GetElementPtrInst>(&I) ||
+          llvm::isa<llvm::ExtractElementInst>(&I) ||
+          llvm::isa<llvm::InsertElementInst>(&I) ||
+          llvm::isa<llvm::ShuffleVectorInst>(&I) ||
+          llvm::isa<llvm::ExtractValueInst>(&I) ||
+          llvm::isa<llvm::InsertValueInst>(&I) ||
+          llvm::isa<llvm::FreezeInst>(&I) || llvm::isa<llvm::AllocaInst>(&I)) {
+        continue;
+      }
+      return false;
+    }
+  }
+
+  return hasReturn;
+}
+
 } // namespace
 
 bool optimizeLLVMFunction(LLVMState& state,
@@ -633,6 +1014,7 @@ bool optimizeLLVMFunction(LLVMState& state,
 
   if (outAnnotations) {
     outAnnotations->removableIfUnused = inferRemovableIfUnused(state, fam);
+    outAnnotations->idempotent = inferIdempotent(state, fam);
   }
 
   // Fast path: if LLVM made zero IR changes after mem2reg, keep original

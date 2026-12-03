@@ -166,6 +166,9 @@ struct LLVMOpt : public Pass {
         if (it->second.removableIfUnused) {
           func->funcAnnotations.removableIfUnused = true;
         }
+        if (it->second.idempotent) {
+          func->funcAnnotations.idempotent = true;
+        }
       }
     }
 #endif
