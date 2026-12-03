@@ -2049,19 +2049,23 @@ struct Lifter {
             outBlock);
           outBlock->list.push_back(builder.makeLocalSet(
             valLoc, maskToWidth(builder.makeLocalGet(p64Loc, Type::i64), width)));
-          Expression* isMinNeg1 = builder.makeBinary(
-            AndInt32,
+          Index isMinNeg1Loc = materialize(
             builder.makeBinary(
-              EqInt64,
-              builder.makeLocalGet(saLoc, Type::i64),
-              builder.makeConst(Literal(std::numeric_limits<int64_t>::min()))),
-            builder.makeBinary(EqInt64,
-                               builder.makeLocalGet(sbLoc, Type::i64),
-                               builder.makeConst(Literal(int64_t(-1)))));
+              AndInt32,
+              builder.makeBinary(
+                EqInt64,
+                builder.makeLocalGet(saLoc, Type::i64),
+                builder.makeConst(
+                  Literal(std::numeric_limits<int64_t>::min()))),
+              builder.makeBinary(EqInt64,
+                                 builder.makeLocalGet(sbLoc, Type::i64),
+                                 builder.makeConst(Literal(int64_t(-1))))),
+            Type::i32,
+            outBlock);
           Expression* unsafeDiv = builder.makeBinary(
             OrInt32,
             builder.makeUnary(EqZInt64, builder.makeLocalGet(sbLoc, Type::i64)),
-            isMinNeg1);
+            builder.makeLocalGet(isMinNeg1Loc, Type::i32));
           Expression* safeB = builder.makeSelect(
             unsafeDiv,
             builder.makeConst(Literal(int64_t(1))),
@@ -2076,7 +2080,10 @@ struct Lifter {
               builder.makeBinary(
                 DivSInt64, builder.makeLocalGet(p64Loc, Type::i64), safeB),
               builder.makeLocalGet(saLoc, Type::i64)));
-          Expression* ov = builder.makeBinary(OrInt32, isMinNeg1, divMismatch);
+          Expression* ov = builder.makeBinary(
+            OrInt32,
+            builder.makeLocalGet(isMinNeg1Loc, Type::i32),
+            divMismatch);
           if (width < 64) {
             Expression* sextBack = signExtendFromWidth(
               builder.makeLocalGet(valLoc, Type::i64), width);

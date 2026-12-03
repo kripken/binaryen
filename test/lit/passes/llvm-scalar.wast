@@ -147,4 +147,25 @@
  (func $float-ops (export "float_ops") (param $a f32) (param $b f32) (result f32)
   (f32.nearest (f32.min (f32.neg (f32.neg (local.get $a))) (local.get $b)))
  )
+
+ ;; Signed 64-bit multiplication overflow check that LLVM turns into
+ ;; @llvm.smul.with.overflow.i64: must produce a valid expression tree with no
+ ;; reused AST nodes.
+ ;; CHECK:      (func $smul64-overflow (param $0 i64) (param $1 i64) (result i64)
+ (func $smul64-overflow (export "smul64_overflow") (param $a i64) (param $b i64) (result i64)
+  (local $p i64)
+  (if (i64.eq (local.get $a) (i64.const -9223372036854775808))
+   (then (if (i64.eq (local.get $b) (i64.const -1)) (then (return (i64.const -1)))))
+  )
+  (if (i64.ne (local.get $b) (i64.const 0))
+   (then
+    (local.set $p (i64.mul (local.get $a) (local.get $b)))
+    (if (i64.ne (i64.div_s (local.get $p) (local.get $b)) (local.get $a))
+     (then (return (i64.const -1)))
+    )
+    (return (local.get $p))
+   )
+  )
+  (i64.const 0)
+ )
 )
