@@ -30,12 +30,20 @@ struct PassOptions;
 
 namespace LLVMBridge {
 
+// Function-level annotations inferred from LLVM IR analysis.
+struct InferredAnnotations {
+  bool removableIfUnused = false;
+};
+
 // Attempts to optimize |func| in |module| using LLVM 22.
 // Returns true if |func| was modified, or false if the function was skipped,
 // unchanged by LLVM, or bailed out safely.
+// If |outAnnotations| is non-null, populates any function annotations inferred
+// from the lowered/optimized LLVM IR (even if the function body was unchanged).
 bool optimizeFunction(Module* module,
                       Function* func,
-                      const PassOptions& options);
+                      const PassOptions& options,
+                      InferredAnnotations* outAnnotations = nullptr);
 
 } // namespace LLVMBridge
 

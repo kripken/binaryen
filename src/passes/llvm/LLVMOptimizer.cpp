@@ -25,11 +25,20 @@
 #include <mutex>
 #include <string>
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -168,9 +177,372 @@ std::string getDefaultPipeline(const PassOptions& options,
   return pipeline;
 }
 
+// Returns true if every reachable cycle in |F| is a reducible natural loop
+// with a provably finite backedge-taken count in ScalarEvolution.
+bool hasFiniteControlFlow(llvm::Function& F,
+                          llvm::DominatorTree& DT,
+                          llvm::FunctionAnalysisManager& fam) {
+  // Iterative DFS from entry to verify reducibility: a flowgraph is reducible
+  // iff every DFS backedge (u -> v) satisfies v dominates u.
+  enum class Color : uint8_t { White, Gray, Black };
+  llvm::DenseMap<const llvm::BasicBlock*, Color> color;
+  struct Frame {
+    const llvm::BasicBlock* bb;
+    llvm::const_succ_iterator it;
+    llvm::const_succ_iterator end;
+  };
+  llvm::SmallVector<Frame, 32> stack;
+  const llvm::BasicBlock* entry = &F.getEntryBlock();
+  color[entry] = Color::Gray;
+  stack.push_back({entry, llvm::succ_begin(entry), llvm::succ_end(entry)});
+  bool hasAnyCycle = false;
+
+  while (!stack.empty()) {
+    auto& top = stack.back();
+    if (top.it == top.end) {
+      color[top.bb] = Color::Black;
+      stack.pop_back();
+      continue;
+    }
+    const llvm::BasicBlock* succ = *top.it++;
+    Color c = color.lookup(succ);
+    if (c == Color::Gray) {
+      hasAnyCycle = true;
+      if (!DT.dominates(succ, top.bb)) {
+        // Irreducible cycle: cannot prove termination via LoopInfo/SCEV.
+        return false;
+      }
+    } else if (c == Color::White) {
+      color[succ] = Color::Gray;
+      stack.push_back({succ, llvm::succ_begin(succ), llvm::succ_end(succ)});
+    }
+  }
+
+  if (!hasAnyCycle) {
+    return true;
+  }
+
+  auto& LI = fam.getResult<llvm::LoopAnalysis>(F);
+  auto& SE = fam.getResult<llvm::ScalarEvolutionAnalysis>(F);
+  for (llvm::Loop* L : LI.getLoopsInPreorder()) {
+    const llvm::SCEV* maxBTC = SE.getSymbolicMaxBackedgeTakenCount(L);
+    if (llvm::isa<llvm::SCEVCouldNotCompute>(maxBTC)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true if |root| can ONLY point to objects freshly allocated inside
+// state.llvmFunc (allocas or fresh GC struct/array allocations), tracing
+// through PHIs, selects, casts, and opaque ref-preserving casts.
+bool isOnlyFreshLocalObject(const llvm::Value* root,
+                            const LLVMState& state,
+                            bool allowNull) {
+  llvm::SmallPtrSet<const llvm::Value*, 16> visited;
+  llvm::SmallVector<const llvm::Value*, 16> worklist;
+  worklist.push_back(root);
+
+  while (!worklist.empty()) {
+    const llvm::Value* v = worklist.pop_back_val();
+    if (!visited.insert(v).second) {
+      continue;
+    }
+    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+      for (const llvm::Value* inc : phi->incoming_values()) {
+        worklist.push_back(inc);
+      }
+    } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(v)) {
+      worklist.push_back(sel->getTrueValue());
+      worklist.push_back(sel->getFalseValue());
+    } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(v)) {
+      worklist.push_back(bc->getOperand(0));
+    } else if (auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastInst>(v)) {
+      worklist.push_back(asc->getOperand(0));
+    } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(v)) {
+      worklist.push_back(gep->getPointerOperand());
+    } else if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(v)) {
+      worklist.push_back(fr->getOperand(0));
+    } else if (llvm::isa<llvm::AllocaInst>(v)) {
+      continue;
+    } else if (llvm::isa<llvm::ConstantPointerNull>(v)) {
+      if (!allowNull) {
+        return false;
+      }
+    } else if (llvm::isa<llvm::UndefValue>(v)) {
+      // Covers PoisonValue as well.
+      continue;
+    } else if (auto* cb = llvm::dyn_cast<llvm::CallBase>(v)) {
+      const llvm::Function* callee = cb->getCalledFunction();
+      if (!callee) {
+        return false;
+      }
+      auto it = state.opaqueOps.find(callee);
+      if (it == state.opaqueOps.end()) {
+        return false;
+      }
+      switch (it->second.kind) {
+        case OpaqueOpKind::StructNew:
+        case OpaqueOpKind::ArrayNew:
+        case OpaqueOpKind::ArrayNewFixed:
+        case OpaqueOpKind::ArrayNewData:
+        case OpaqueOpKind::ArrayNewElem:
+          continue;
+        case OpaqueOpKind::RefAs:
+        case OpaqueOpKind::RefCast:
+          worklist.push_back(cb->getArgOperand(0));
+          continue;
+        default:
+          return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true if a call to state.wasmFunc whose result is unused can be safely
+// removed (i.e. @binaryen.removable.if.unused): it terminates, never throws or
+// suspends, never traps (unless trapsNeverHappen), never synchronizes, and
+// only ever mutates freshly allocated local objects that do not escape except
+// possibly via the return value.
+bool inferRemovableIfUnused(const LLVMState& state,
+                            llvm::FunctionAnalysisManager& fam) {
+  llvm::Function& F = *state.llvmFunc;
+  if (F.empty()) {
+    return false;
+  }
+
+  auto& DT = fam.getResult<llvm::DominatorTreeAnalysis>(F);
+  if (!hasFiniteControlFlow(F, DT, fam)) {
+    return false;
+  }
+
+  const bool tnh = state.options.trapsNeverHappen;
+  const llvm::DataLayout& DL = state.llvmMod.getDataLayout();
+  bool hasReturn = false;
+
+  for (const llvm::BasicBlock& BB : F) {
+    if (!DT.isReachableFromEntry(&BB)) {
+      continue;
+    }
+    for (const llvm::Instruction& I : BB) {
+      if (llvm::isa<llvm::ReturnInst>(&I)) {
+        hasReturn = true;
+        continue;
+      }
+      if (llvm::isa<llvm::BranchInst>(&I) || llvm::isa<llvm::SwitchInst>(&I)) {
+        continue;
+      }
+      if (llvm::isa<llvm::UnreachableInst>(&I)) {
+        if (!tnh) {
+          return false;
+        }
+        continue;
+      }
+      if (auto* li = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        if (li->isAtomic() || li->isVolatile()) {
+          return false;
+        }
+        continue;
+      }
+      if (auto* si = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        if (si->isAtomic() || si->isVolatile()) {
+          return false;
+        }
+        if (!isOnlyFreshLocalObject(
+              si->getPointerOperand(), state, /*allowNull=*/false)) {
+          return false;
+        }
+        continue;
+      }
+      if (auto* cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        const llvm::Function* callee = cb->getCalledFunction();
+        if (!callee) {
+          return false;
+        }
+        if (callee->isIntrinsic()) {
+          if (llvm::isAssumeLikeIntrinsic(cb)) {
+            continue;
+          }
+          if (cb->doesNotAccessMemory() && cb->willReturn() &&
+              cb->doesNotThrow() &&
+              (tnh || llvm::isSafeToSpeculativelyExecute(cb))) {
+            continue;
+          }
+          return false;
+        }
+        auto it = state.opaqueOps.find(callee);
+        if (it == state.opaqueOps.end()) {
+          return false;
+        }
+        const OpaqueOpInfo& info = it->second;
+        bool nonTrapping = cb->doesNotThrow() && cb->willReturn();
+        bool noSync = cb->hasFnAttr(llvm::Attribute::NoSync);
+        switch (info.kind) {
+          case OpaqueOpKind::Trap:
+          case OpaqueOpKind::CheckMem:
+            if (!tnh) {
+              return false;
+            }
+            continue;
+          case OpaqueOpKind::Call: {
+            Function* targetFunc = state.wasmModule->getFunction(info.name);
+            if (targetFunc->funcAnnotations.removableIfUnused) {
+              continue;
+            }
+            if (nonTrapping && noSync && cb->onlyReadsMemory()) {
+              continue;
+            }
+            return false;
+          }
+          case OpaqueOpKind::CallIndirect:
+          case OpaqueOpKind::CallRef:
+            if (nonTrapping && noSync && cb->onlyReadsMemory()) {
+              continue;
+            }
+            return false;
+          case OpaqueOpKind::StructNew:
+          case OpaqueOpKind::ArrayNew:
+          case OpaqueOpKind::ArrayNewFixed:
+          case OpaqueOpKind::ArrayNewData:
+          case OpaqueOpKind::ArrayNewElem:
+            if (nonTrapping && noSync) {
+              continue;
+            }
+            return false;
+          case OpaqueOpKind::StructSet: {
+            if (!noSync) {
+              return false;
+            }
+            bool freshNonNull = isOnlyFreshLocalObject(
+              cb->getArgOperand(0), state, /*allowNull=*/false);
+            if (freshNonNull) {
+              continue;
+            }
+            if (nonTrapping &&
+                isOnlyFreshLocalObject(
+                  cb->getArgOperand(0), state, /*allowNull=*/tnh)) {
+              continue;
+            }
+            return false;
+          }
+          case OpaqueOpKind::ArraySet:
+          case OpaqueOpKind::ArrayStore:
+          case OpaqueOpKind::ArrayFill:
+          case OpaqueOpKind::ArrayCopy:
+          case OpaqueOpKind::ArrayInitData:
+          case OpaqueOpKind::ArrayInitElem:
+            if (nonTrapping && noSync &&
+                isOnlyFreshLocalObject(
+                  cb->getArgOperand(0), state, /*allowNull=*/tnh)) {
+              continue;
+            }
+            return false;
+          case OpaqueOpKind::StructGet:
+          case OpaqueOpKind::ArrayLen:
+          case OpaqueOpKind::I31Get: {
+            if (!noSync || !cb->onlyReadsMemory()) {
+              return false;
+            }
+            if (nonTrapping ||
+                llvm::isKnownNonZero(cb->getArgOperand(0), DL)) {
+              continue;
+            }
+            return false;
+          }
+          case OpaqueOpKind::RefAs: {
+            if (!noSync || !cb->onlyReadsMemory()) {
+              return false;
+            }
+            if (nonTrapping ||
+                (info.refAsOp == RefAsNonNull &&
+                 llvm::isKnownNonZero(cb->getArgOperand(0), DL))) {
+              continue;
+            }
+            return false;
+          }
+          case OpaqueOpKind::StringNew:
+          case OpaqueOpKind::StringConcat:
+          case OpaqueOpKind::StringSliceWTF:
+          case OpaqueOpKind::StringConst:
+          case OpaqueOpKind::StringMeasure:
+          case OpaqueOpKind::StringEq:
+          case OpaqueOpKind::StringTest:
+          case OpaqueOpKind::StringWTF16Get:
+            if (nonTrapping && noSync) {
+              continue;
+            }
+            return false;
+          case OpaqueOpKind::ArrayGet:
+          case OpaqueOpKind::ArrayLoad:
+          case OpaqueOpKind::RefFunc:
+          case OpaqueOpKind::RefI31:
+          case OpaqueOpKind::RefTest:
+          case OpaqueOpKind::RefTestDescEq:
+          case OpaqueOpKind::RefCast:
+          case OpaqueOpKind::RefGetDesc:
+          case OpaqueOpKind::MemorySize:
+          case OpaqueOpKind::TableSize:
+          case OpaqueOpKind::TableGet:
+          case OpaqueOpKind::TruncS32F32:
+          case OpaqueOpKind::TruncU32F32:
+          case OpaqueOpKind::TruncS32F64:
+          case OpaqueOpKind::TruncU32F64:
+          case OpaqueOpKind::TruncS64F32:
+          case OpaqueOpKind::TruncU64F32:
+          case OpaqueOpKind::TruncS64F64:
+          case OpaqueOpKind::TruncU64F64:
+          case OpaqueOpKind::SIMDUnary:
+          case OpaqueOpKind::SIMDBinary:
+          case OpaqueOpKind::SIMDTernary:
+          case OpaqueOpKind::SIMDShift:
+          case OpaqueOpKind::SIMDExtract:
+          case OpaqueOpKind::SIMDReplace:
+          case OpaqueOpKind::SIMDLoad:
+          case OpaqueOpKind::SIMDLoadStoreLane:
+          case OpaqueOpKind::WideIntAddSub:
+          case OpaqueOpKind::WideIntMul:
+            if (nonTrapping && noSync && cb->onlyReadsMemory()) {
+              continue;
+            }
+            return false;
+          default:
+            return false;
+        }
+      }
+      if (llvm::isa<llvm::BinaryOperator>(&I) ||
+          llvm::isa<llvm::UnaryOperator>(&I) ||
+          llvm::isa<llvm::CastInst>(&I) || llvm::isa<llvm::CmpInst>(&I) ||
+          llvm::isa<llvm::SelectInst>(&I) || llvm::isa<llvm::PHINode>(&I) ||
+          llvm::isa<llvm::GetElementPtrInst>(&I) ||
+          llvm::isa<llvm::ExtractElementInst>(&I) ||
+          llvm::isa<llvm::InsertElementInst>(&I) ||
+          llvm::isa<llvm::ShuffleVectorInst>(&I) ||
+          llvm::isa<llvm::ExtractValueInst>(&I) ||
+          llvm::isa<llvm::InsertValueInst>(&I) ||
+          llvm::isa<llvm::FreezeInst>(&I) || llvm::isa<llvm::AllocaInst>(&I)) {
+        unsigned op = I.getOpcode();
+        if (!tnh &&
+            (op == llvm::Instruction::SDiv || op == llvm::Instruction::UDiv ||
+             op == llvm::Instruction::SRem || op == llvm::Instruction::URem) &&
+            !llvm::isSafeToSpeculativelyExecute(&I)) {
+          return false;
+        }
+        continue;
+      }
+      return false;
+    }
+  }
+
+  return hasReturn;
+}
+
 } // namespace
 
-bool optimizeLLVMFunction(LLVMState& state) {
+bool optimizeLLVMFunction(LLVMState& state,
+                          InferredAnnotations* outAnnotations) {
   ensureWebAssemblyTargetInitialized();
 
   bool dumpIR = state.options.arguments.contains("llvm-dump-ir");
@@ -243,6 +615,7 @@ bool optimizeLLVMFunction(LLVMState& state) {
   }
 
   auto pa = optFPM.run(*state.llvmFunc, fam);
+  fam.invalidate(*state.llvmFunc, pa);
 
   std::string afterOptIR = fingerprintIR();
   if (dumpIR) {
@@ -257,6 +630,10 @@ bool optimizeLLVMFunction(LLVMState& state) {
     WASM_UNREACHABLE("LLVM optimization produced invalid LLVM IR");
   }
 #endif
+
+  if (outAnnotations) {
+    outAnnotations->removableIfUnused = inferRemovableIfUnused(state, fam);
+  }
 
   // Fast path: if LLVM made zero IR changes after mem2reg, keep original
   // Binaryen IR untouched (unless llvm-always-lift is set for testing).

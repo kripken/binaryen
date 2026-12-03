@@ -19,6 +19,8 @@
 // middle-end optimization pipeline, and lifting back to Binaryen IR.
 //
 
+#include <unordered_map>
+
 #include "ir/cost.h"
 #include "ir/manipulation.h"
 #include "pass.h"
@@ -29,13 +31,21 @@ namespace wasm {
 
 namespace {
 
+using InferredAnnotationsMap =
+  std::unordered_map<Function*, LLVMBridge::InferredAnnotations>;
+
 struct LLVMOptFunc : public Pass {
+  InferredAnnotationsMap* inferred;
+
+  explicit LLVMOptFunc(InferredAnnotationsMap* inferred)
+    : inferred(inferred) {}
+
   bool isFunctionParallel() override { return true; }
 
   bool invalidatesDWARF() override { return true; }
 
   std::unique_ptr<Pass> create() override {
-    return std::make_unique<LLVMOptFunc>();
+    return std::make_unique<LLVMOptFunc>(inferred);
   }
 
   void runOnFunction(Module* module, Function* func) override {
@@ -57,7 +67,10 @@ struct LLVMOptFunc : public Pass {
       savedCost = CostAnalyzer(func->body).cost;
     }
 
-    if (!LLVMBridge::optimizeFunction(module, func, options)) {
+    LLVMBridge::InferredAnnotations ann;
+    bool modified = LLVMBridge::optimizeFunction(module, func, options, &ann);
+    inferred->at(func) = ann;
+    if (!modified) {
       return;
     }
 
@@ -124,6 +137,16 @@ struct LLVMOpt : public Pass {
       }
     }
 
+    // Pre-populate per-function slots so parallel LLVMOptFunc workers can record
+    // inferred annotations without mutating funcAnnotations concurrently with
+    // other threads' cleanup passes.
+    InferredAnnotationsMap inferred;
+    for (auto& func : module->functions) {
+      if (!func->imported()) {
+        inferred.emplace(func.get(), LLVMBridge::InferredAnnotations{});
+      }
+    }
+
     PassRunner runner(module, getPassOptions());
     runner.setIsNested(true);
     if (hadGlobalEffects) {
@@ -132,11 +155,19 @@ struct LLVMOpt : public Pass {
       runner.add("discard-global-effects");
     }
     runner.add("generate-global-effects");
-    runner.add(std::make_unique<LLVMOptFunc>());
+    runner.add(std::make_unique<LLVMOptFunc>(&inferred));
     if (!hadGlobalEffects) {
       runner.add("discard-global-effects");
     }
     runner.run();
+
+    for (auto& func : module->functions) {
+      if (auto it = inferred.find(func.get()); it != inferred.end()) {
+        if (it->second.removableIfUnused) {
+          func->funcAnnotations.removableIfUnused = true;
+        }
+      }
+    }
 #endif
   }
 };

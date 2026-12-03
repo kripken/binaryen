@@ -24,7 +24,8 @@ namespace wasm::LLVMBridge {
 
 bool optimizeFunction(Module* module,
                       Function* func,
-                      const PassOptions& options) {
+                      const PassOptions& options,
+                      InferredAnnotations* outAnnotations) {
   llvm::LLVMContext ctx;
   llvm::Module llvmMod("byn_llvm", ctx);
   LLVMState state(module, func, options, ctx, llvmMod);
@@ -32,7 +33,7 @@ bool optimizeFunction(Module* module,
   if (!lowerBinaryenToLLVM(state)) {
     return false;
   }
-  if (!optimizeLLVMFunction(state)) {
+  if (!optimizeLLVMFunction(state, outAnnotations)) {
     return false;
   }
   return liftLLVMToBinaryen(state);

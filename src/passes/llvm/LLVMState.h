@@ -43,6 +43,7 @@
 
 #include "ir/effects.h"
 #include "pass.h"
+#include "passes/llvm/LLVMBridge.h"
 #include "wasm.h"
 
 namespace wasm::LLVMBridge {
@@ -3074,7 +3075,10 @@ struct LLVMState {
 bool lowerBinaryenToLLVM(LLVMState& state);
 
 // Stage 2: Run mem2reg and LLVM 22's optimization pipeline on state.llvmFunc.
-bool optimizeLLVMFunction(LLVMState& state);
+// If |outAnnotations| is non-null, infers function-level annotations from the
+// optimized LLVM IR even when the IR itself was unchanged.
+bool optimizeLLVMFunction(LLVMState& state,
+                          InferredAnnotations* outAnnotations = nullptr);
 
 // Stage 3: Lift the optimized LLVM IR back to Binaryen IR via Relooper.
 bool liftLLVMToBinaryen(LLVMState& state);
