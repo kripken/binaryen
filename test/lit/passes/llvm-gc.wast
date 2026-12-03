@@ -139,4 +139,30 @@
    )
   )
  )
+
+ ;; 12. Non-nullable local dominating a loop must NOT retain redundant
+ ;; ref.as_non_null wrappers after post-Relooper cleanup.
+ ;; CHECK:      (func $gc-nonnull-no-redundant-ref-as (
+ ;; CHECK-NOT:   ref.as_non_null
+ ;; CHECK:       (loop
+ (func $gc-nonnull-no-redundant-ref-as (export "gc_nonnull_no_redundant_ref_as") (param $x anyref) (param $n i32) (result i32)
+  (local $p (ref $pair))
+  (local $sum i32)
+  (local.set $p (ref.cast (ref $pair) (local.get $x)))
+  (loop $lp
+   (local.set $sum
+    (i32.add
+     (local.get $sum)
+     (if (result i32)
+      (ref.test (ref $pair) (local.get $p))
+      (then (struct.get $pair $a (local.get $p)))
+      (else (struct.get $pair $b (local.get $p)))
+     )
+    )
+   )
+   (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+   (br_if $lp (local.get $n))
+  )
+  (local.get $sum)
+ )
 )

@@ -69,6 +69,15 @@ struct LLVMOpt : public Pass {
       cleanupRunner.setIsNested(true);
       cleanupRunner.add("remove-unused-brs");
       cleanupRunner.add("merge-blocks");
+      if (module->features.hasGC()) {
+        // Restore non-nullable local types once Relooper's extra blocks are
+        // merged, before optimize-instructions/simplify-locals so redundant
+        // ref.as_non_null wrappers inserted by handleNonDefaultableLocals are
+        // stripped cleanly.
+        cleanupRunner.add("local-subtyping");
+        cleanupRunner.add("optimize-casts");
+      }
+      cleanupRunner.add("optimize-instructions");
       cleanupRunner.add("simplify-locals");
       cleanupRunner.add("coalesce-locals");
       cleanupRunner.add("reorder-locals");
@@ -78,6 +87,8 @@ struct LLVMOpt : public Pass {
       cleanupRunner.add("dce");
       if (module->features.hasGC()) {
         cleanupRunner.add("local-subtyping");
+        cleanupRunner.add("optimize-casts");
+        cleanupRunner.add("optimize-instructions");
       }
       cleanupRunner.runOnFunction(func);
     }
