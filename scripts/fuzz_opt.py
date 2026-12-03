@@ -2769,6 +2769,7 @@ opt_choices = [
     ("--heap-store-optimization",),
     ("--generate-stack-ir",),
     ("--licm",),
+    ("--llvm",),
     ("--local-subtyping",),
     ("--mark-noreturn",),
     ("--memory-packing",),
@@ -2860,6 +2861,10 @@ def get_random_opts():
         usable_opt_choices = [choice
                               for choice in opt_choices
                               if choice not in requires_closed_world]
+    if not HAS_LLVM_OPT:
+        usable_opt_choices = [choice
+                              for choice in usable_opt_choices
+                              if '--llvm' not in choice]
 
     # core opts
     while True:
@@ -2893,6 +2898,10 @@ def get_random_opts():
                 continue
             if '--enable-gc' not in FEATURE_OPTS:
                 print('avoiding --relax-nullability due to it requiring GC')
+                continue
+        if '--llvm' in choice:
+            if NANS:
+                print('avoiding --llvm due to NaN payload differences vs interpreter')
                 continue
         flag_groups.append(choice)
         if len(flag_groups) > 20 or random.random() < 0.3:
@@ -2939,6 +2948,13 @@ def get_random_opts():
 # then we target the MVP.
 FEATURE_DISABLE_FLAGS = run([in_bin('wasm-opt'), '--print-features', in_binaryen('test', 'hello_world.wat')] + CONSTANT_FEATURE_OPTS).replace('--enable', '--disable').strip().split('\n')
 print('FEATURE_DISABLE_FLAGS:', FEATURE_DISABLE_FLAGS)
+
+HAS_LLVM_OPT = subprocess.run(
+    [in_bin('wasm-opt'), in_binaryen('test', 'hello_world.wat'), '--llvm', '-o', os.devnull],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+).returncode == 0
+print('HAS_LLVM_OPT:', HAS_LLVM_OPT)
 
 # some features depend on other features, so if a required feature is
 # disabled, its dependent features need to be disabled as well.
