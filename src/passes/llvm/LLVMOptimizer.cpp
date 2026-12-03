@@ -136,7 +136,7 @@ std::string getDefaultPipeline(const PassOptions& options,
     "jump-threading,"
     "correlated-propagation,"
     "simplifycfg<no-switch-to-lookup>,"
-    "instcombine,"
+    "instcombine<no-verify-fixpoint>,"
     "aggressive-instcombine,"
     "reassociate,"
     "constraint-elimination,"
@@ -144,7 +144,7 @@ std::string getDefaultPipeline(const PassOptions& options,
     "licm<no-allowspeculation>,loop-rotate,licm<allowspeculation>,"
     "simple-loop-unswitch),"
     "simplifycfg<no-switch-to-lookup>,"
-    "instcombine,"
+    "instcombine<no-verify-fixpoint>,"
     "loop(" +
     loopPasses +
     "),"
@@ -152,7 +152,7 @@ std::string getDefaultPipeline(const PassOptions& options,
     "gvn,"
     "sccp,"
     "bdce,"
-    "instcombine,"
+    "instcombine<no-verify-fixpoint>,"
     "jump-threading,"
     "correlated-propagation,"
     "adce,";
@@ -163,7 +163,7 @@ std::string getDefaultPipeline(const PassOptions& options,
     "dse,"
     "loop-mssa(licm<allowspeculation>),"
     "simplifycfg<no-switch-to-lookup;hoist-common-insts;sink-common-insts>,"
-    "instcombine,"
+    "instcombine<no-verify-fixpoint>,"
     "unreachableblockelim";
   return pipeline;
 }

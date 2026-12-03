@@ -43,9 +43,20 @@ namespace wasm::LLVMBridge {
 
 namespace {
 
-bool isPhase2Type(Type t) {
-  return t == Type::none || t == Type::unreachable || t == Type::i32 ||
-         t == Type::i64 || t == Type::f32 || t == Type::f64;
+bool isSupportedType(Type t) {
+  if (t == Type::none || t == Type::unreachable || t == Type::i32 ||
+      t == Type::i64 || t == Type::f32 || t == Type::f64 || t.isRef()) {
+    return true;
+  }
+  if (t.isTuple()) {
+    for (Type elem : t) {
+      if (elem.isTuple() || !isSupportedType(elem)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 bool isPhase2UnaryOp(UnaryOp op) {
@@ -219,11 +230,11 @@ struct SupportScanner
   }
 
   bool checkSigSupported(Signature sig) {
-    if (!isPhase2Type(sig.results)) {
+    if (!isSupportedType(sig.results)) {
       return false;
     }
     for (Type p : sig.params) {
-      if (!isPhase2Type(p)) {
+      if (!isSupportedType(p)) {
         return false;
       }
     }
@@ -234,7 +245,7 @@ struct SupportScanner
     if (!supported) {
       return;
     }
-    if (!isPhase2Type(curr->type)) {
+    if (!isSupportedType(curr->type)) {
       supported = false;
       return;
     }
@@ -253,6 +264,38 @@ struct SupportScanner
       case Expression::ReturnId:
       case Expression::UnreachableId:
       case Expression::DataDropId:
+      case Expression::TupleMakeId:
+      case Expression::TupleExtractId:
+      case Expression::RefNullId:
+      case Expression::RefIsNullId:
+      case Expression::RefFuncId:
+      case Expression::RefEqId:
+      case Expression::RefAsId:
+      case Expression::RefI31Id:
+      case Expression::I31GetId:
+      case Expression::RefTestId:
+      case Expression::RefCastId:
+      case Expression::RefGetDescId:
+      case Expression::BrOnId:
+      case Expression::ArrayLenId:
+      case Expression::TableGetId:
+      case Expression::TableSetId:
+      case Expression::TableSizeId:
+      case Expression::TableGrowId:
+      case Expression::TableFillId:
+      case Expression::TableCopyId:
+      case Expression::TableInitId:
+      case Expression::ElemDropId:
+      case Expression::ThrowRefId:
+      case Expression::StringNewId:
+      case Expression::StringConstId:
+      case Expression::StringMeasureId:
+      case Expression::StringEncodeId:
+      case Expression::StringConcatId:
+      case Expression::StringEqId:
+      case Expression::StringTestId:
+      case Expression::StringWTF16GetId:
+      case Expression::StringSliceWTFId:
         return;
       case Expression::UnaryId:
         if (!isPhase2UnaryOp(curr->cast<Unary>()->op)) {
@@ -266,14 +309,14 @@ struct SupportScanner
         return;
       case Expression::GlobalGetId: {
         auto* g = state.wasmModule->getGlobal(curr->cast<GlobalGet>()->name);
-        if (!isPhase2Type(g->type)) {
+        if (g->type.isTuple() || !isSupportedType(g->type)) {
           supported = false;
         }
         return;
       }
       case Expression::GlobalSetId: {
         auto* g = state.wasmModule->getGlobal(curr->cast<GlobalSet>()->name);
-        if (!isPhase2Type(g->type)) {
+        if (g->type.isTuple() || !isSupportedType(g->type)) {
           supported = false;
         }
         return;
@@ -292,7 +335,7 @@ struct SupportScanner
         auto* st = curr->cast<Store>();
         if (st->isAtomic() ||
             !checkMemorySupported(st->memory, /*requireUnshared=*/true) ||
-            !isPhase2Type(st->valueType) ||
+            !isSupportedType(st->valueType) ||
             (st->bytes != 1 && st->bytes != 2 && st->bytes != 4 &&
              st->bytes != 8)) {
           supported = false;
@@ -344,7 +387,112 @@ struct SupportScanner
         }
         return;
       }
+      case Expression::CallRefId: {
+        auto* call = curr->cast<CallRef>();
+        if (call->target->type.isRef() && !call->target->type.isBottomRef()) {
+          if (!checkSigSupported(call->target->type.getHeapType().getSignature())) {
+            supported = false;
+          }
+        }
+        return;
+      }
+      case Expression::ThrowId: {
+        auto* th = curr->cast<Throw>();
+        auto* tag = state.wasmModule->getTagOrNull(th->tag);
+        if (!tag) {
+          supported = false;
+          return;
+        }
+        for (Type p : tag->params()) {
+          if (!isSupportedType(p)) {
+            supported = false;
+            return;
+          }
+        }
+        return;
+      }
+      case Expression::StructNewId: {
+        auto* sn = curr->cast<StructNew>();
+        if (sn->type.isRef() && sn->type.getHeapType().isStruct()) {
+          for (const auto& f : sn->type.getHeapType().getStruct().fields) {
+            if (!isSupportedType(f.type)) {
+              supported = false;
+              return;
+            }
+          }
+        }
+        return;
+      }
+      case Expression::StructGetId: {
+        auto* sg = curr->cast<StructGet>();
+        if (sg->ref->type.isRef() && !sg->ref->type.isBottomRef()) {
+          const auto& f = sg->ref->type.getHeapType().getStruct().fields[sg->index];
+          if (!isSupportedType(f.type)) {
+            supported = false;
+          }
+        }
+        return;
+      }
+      case Expression::StructSetId: {
+        auto* ss = curr->cast<StructSet>();
+        if (ss->ref->type.isRef() && !ss->ref->type.isBottomRef()) {
+          const auto& f = ss->ref->type.getHeapType().getStruct().fields[ss->index];
+          if (!isSupportedType(f.type)) {
+            supported = false;
+          }
+        }
+        return;
+      }
+      case Expression::ArrayNewId:
+      case Expression::ArrayNewDataId:
+      case Expression::ArrayNewElemId:
+      case Expression::ArrayNewFixedId: {
+        if (curr->type.isRef() && curr->type.getHeapType().isArray()) {
+          if (!isSupportedType(curr->type.getHeapType().getArray().element.type)) {
+            supported = false;
+          }
+        }
+        return;
+      }
+      case Expression::ArrayGetId: {
+        auto* ag = curr->cast<ArrayGet>();
+        if (ag->ref->type.isRef() && !ag->ref->type.isBottomRef()) {
+          if (!isSupportedType(ag->ref->type.getHeapType().getArray().element.type)) {
+            supported = false;
+          }
+        }
+        return;
+      }
+      case Expression::ArraySetId: {
+        auto* as = curr->cast<ArraySet>();
+        if (as->ref->type.isRef() && !as->ref->type.isBottomRef()) {
+          if (!isSupportedType(as->ref->type.getHeapType().getArray().element.type)) {
+            supported = false;
+          }
+        }
+        return;
+      }
+      case Expression::ArrayLoadId: {
+        auto* al = curr->cast<ArrayLoad>();
+        if (al->bytes != 1 && al->bytes != 2 && al->bytes != 4 && al->bytes != 8) {
+          supported = false;
+        }
+        return;
+      }
+      case Expression::ArrayStoreId: {
+        auto* as = curr->cast<ArrayStore>();
+        if (as->bytes != 1 && as->bytes != 2 && as->bytes != 4 && as->bytes != 8) {
+          supported = false;
+        }
+        return;
+      }
+      case Expression::ArrayCopyId:
+      case Expression::ArrayFillId:
+      case Expression::ArrayInitDataId:
+      case Expression::ArrayInitElemId:
+        return;
       default:
+        // Skips Try, TryTable, Rethrow, Pop, continuations, SIMD, atomics, etc.
         supported = false;
         return;
     }
@@ -356,11 +504,11 @@ bool canLowerFunction(const LLVMState& state) {
   if (!func->body) {
     return false;
   }
-  if (!isPhase2Type(func->getResults())) {
+  if (!isSupportedType(func->getResults())) {
     return false;
   }
   for (Index i = 0; i < func->getNumLocals(); ++i) {
-    if (!isPhase2Type(func->getLocalType(i))) {
+    if (!isSupportedType(func->getLocalType(i))) {
       return false;
     }
   }
@@ -370,16 +518,18 @@ bool canLowerFunction(const LLVMState& state) {
 }
 
 struct Lowerer {
+  using SlotList = llvm::SmallVector<llvm::AllocaInst*, 4>;
+
   LLVMState& state;
   llvm::IRBuilder<> builder;
   llvm::BasicBlock* entryBB = nullptr;
-  std::vector<llvm::AllocaInst*> localAllocas;
-  std::vector<llvm::Type*> localTypes;
+  std::vector<SlotList> localAllocas;
+  std::vector<Type> localWasmTypes;
 
   struct LabelTarget {
     llvm::BasicBlock* destBB = nullptr;
-    llvm::AllocaInst* valueSlot = nullptr;
-    llvm::Type* valueType = nullptr;
+    SlotList valueSlots;
+    Type valueType = Type::none;
     bool isLoop = false;
   };
   std::unordered_map<Name, LabelTarget> labels;
@@ -395,6 +545,55 @@ struct Lowerer {
                                       const llvm::Twine& name = "") {
     llvm::IRBuilder<> entryBuilder(entryBB, entryBB->getFirstInsertionPt());
     return entryBuilder.CreateAlloca(ty, nullptr, name);
+  }
+
+  SlotList createSlots(Type wasmTy, const std::string& prefix = "") {
+    SlotList slots;
+    if (!wasmTy.isConcrete()) {
+      return slots;
+    }
+    if (wasmTy.isTuple()) {
+      for (Index i = 0; i < wasmTy.size(); ++i) {
+        slots.push_back(createEntryAlloca(
+          state.toLLVMType(wasmTy[i]),
+          prefix.empty() ? "" : prefix + "." + std::to_string(i)));
+      }
+    } else {
+      slots.push_back(createEntryAlloca(state.toLLVMType(wasmTy), prefix));
+    }
+    return slots;
+  }
+
+  void storeSlots(llvm::IRBuilder<>& b,
+                  const SlotList& slots,
+                  llvm::Value* val) {
+    if (slots.empty()) {
+      return;
+    }
+    assert(val);
+    if (slots.size() == 1) {
+      b.CreateStore(val, slots[0]);
+      return;
+    }
+    for (unsigned i = 0; i < slots.size(); ++i) {
+      b.CreateStore(b.CreateExtractValue(val, i), slots[i]);
+    }
+  }
+
+  llvm::Value* loadSlots(const SlotList& slots, Type wasmTy) {
+    if (slots.empty()) {
+      return nullptr;
+    }
+    if (slots.size() == 1) {
+      return builder.CreateLoad(state.toLLVMType(wasmTy), slots[0]);
+    }
+    llvm::Value* agg = llvm::PoisonValue::get(state.toLLVMType(wasmTy));
+    for (unsigned i = 0; i < slots.size(); ++i) {
+      llvm::Value* elem =
+        builder.CreateLoad(state.toLLVMType(wasmTy[i]), slots[i]);
+      agg = builder.CreateInsertValue(agg, elem, i);
+    }
+    return agg;
   }
 
   void emitTrap() {
@@ -484,6 +683,104 @@ struct Lowerer {
         return emitCall(curr->cast<Call>());
       case Expression::CallIndirectId:
         return emitCallIndirect(curr->cast<CallIndirect>());
+      case Expression::CallRefId:
+        return emitCallRef(curr->cast<CallRef>());
+      case Expression::ThrowId:
+        return emitThrow(curr->cast<Throw>());
+      case Expression::ThrowRefId:
+        return emitThrowRef(curr->cast<ThrowRef>());
+      case Expression::TupleMakeId:
+        return emitTupleMake(curr->cast<TupleMake>());
+      case Expression::TupleExtractId:
+        return emitTupleExtract(curr->cast<TupleExtract>());
+      case Expression::RefNullId:
+        return emitRefNull(curr->cast<RefNull>());
+      case Expression::RefIsNullId:
+        return emitRefIsNull(curr->cast<RefIsNull>());
+      case Expression::RefFuncId:
+        return emitRefFunc(curr->cast<RefFunc>());
+      case Expression::RefEqId:
+        return emitRefEq(curr->cast<RefEq>());
+      case Expression::RefAsId:
+        return emitRefAs(curr->cast<RefAs>());
+      case Expression::RefI31Id:
+        return emitRefI31(curr->cast<RefI31>());
+      case Expression::I31GetId:
+        return emitI31Get(curr->cast<I31Get>());
+      case Expression::RefTestId:
+        return emitRefTest(curr->cast<RefTest>());
+      case Expression::RefCastId:
+        return emitRefCast(curr->cast<RefCast>());
+      case Expression::RefGetDescId:
+        return emitRefGetDesc(curr->cast<RefGetDesc>());
+      case Expression::BrOnId:
+        return emitBrOn(curr->cast<BrOn>());
+      case Expression::StructNewId:
+        return emitStructNew(curr->cast<StructNew>());
+      case Expression::StructGetId:
+        return emitStructGet(curr->cast<StructGet>());
+      case Expression::StructSetId:
+        return emitStructSet(curr->cast<StructSet>());
+      case Expression::ArrayNewId:
+        return emitArrayNew(curr->cast<ArrayNew>());
+      case Expression::ArrayNewDataId:
+        return emitArrayNewData(curr->cast<ArrayNewData>());
+      case Expression::ArrayNewElemId:
+        return emitArrayNewElem(curr->cast<ArrayNewElem>());
+      case Expression::ArrayNewFixedId:
+        return emitArrayNewFixed(curr->cast<ArrayNewFixed>());
+      case Expression::ArrayGetId:
+        return emitArrayGet(curr->cast<ArrayGet>());
+      case Expression::ArraySetId:
+        return emitArraySet(curr->cast<ArraySet>());
+      case Expression::ArrayLoadId:
+        return emitArrayLoad(curr->cast<ArrayLoad>());
+      case Expression::ArrayStoreId:
+        return emitArrayStore(curr->cast<ArrayStore>());
+      case Expression::ArrayLenId:
+        return emitArrayLen(curr->cast<ArrayLen>());
+      case Expression::ArrayCopyId:
+        return emitArrayCopy(curr->cast<ArrayCopy>());
+      case Expression::ArrayFillId:
+        return emitArrayFill(curr->cast<ArrayFill>());
+      case Expression::ArrayInitDataId:
+        return emitArrayInitData(curr->cast<ArrayInitData>());
+      case Expression::ArrayInitElemId:
+        return emitArrayInitElem(curr->cast<ArrayInitElem>());
+      case Expression::TableGetId:
+        return emitTableGet(curr->cast<TableGet>());
+      case Expression::TableSetId:
+        return emitTableSet(curr->cast<TableSet>());
+      case Expression::TableSizeId:
+        return emitTableSize(curr->cast<TableSize>());
+      case Expression::TableGrowId:
+        return emitTableGrow(curr->cast<TableGrow>());
+      case Expression::TableFillId:
+        return emitTableFill(curr->cast<TableFill>());
+      case Expression::TableCopyId:
+        return emitTableCopy(curr->cast<TableCopy>());
+      case Expression::TableInitId:
+        return emitTableInit(curr->cast<TableInit>());
+      case Expression::ElemDropId:
+        return emitElemDrop(curr->cast<ElemDrop>());
+      case Expression::StringNewId:
+        return emitStringNew(curr->cast<StringNew>());
+      case Expression::StringConstId:
+        return emitStringConst(curr->cast<StringConst>());
+      case Expression::StringMeasureId:
+        return emitStringMeasure(curr->cast<StringMeasure>());
+      case Expression::StringEncodeId:
+        return emitStringEncode(curr->cast<StringEncode>());
+      case Expression::StringConcatId:
+        return emitStringConcat(curr->cast<StringConcat>());
+      case Expression::StringEqId:
+        return emitStringEq(curr->cast<StringEq>());
+      case Expression::StringTestId:
+        return emitStringTest(curr->cast<StringTest>());
+      case Expression::StringWTF16GetId:
+        return emitStringWTF16Get(curr->cast<StringWTF16Get>());
+      case Expression::StringSliceWTFId:
+        return emitStringSliceWTF(curr->cast<StringSliceWTF>());
       case Expression::ConstId:
         return emitConst(curr->cast<Const>());
       case Expression::UnaryId:
@@ -501,7 +798,7 @@ struct Lowerer {
         emitTrap();
         return nullptr;
       default:
-        WASM_UNREACHABLE("unexpected expression in Phase 2 lowerer");
+        WASM_UNREACHABLE("unexpected expression in Phase 3 lowerer");
     }
   }
 
@@ -510,6 +807,10 @@ struct Lowerer {
     auto* ld = builder.CreateLoad(state.toLLVMType(curr->type), gv);
     ld->setMetadata(llvm::LLVMContext::MD_tbaa,
                     state.tbaa.getGlobalTag(curr->name));
+    if (curr->type.isNonNullableRef()) {
+      ld->setMetadata(llvm::LLVMContext::MD_nonnull,
+                      llvm::MDNode::get(state.ctx, {}));
+    }
     return ld;
   }
 
@@ -750,6 +1051,1159 @@ struct Lowerer {
     return curr->type == Type::none ? nullptr : static_cast<llvm::Value*>(callInst);
   }
 
+  llvm::Value* emitCallRef(CallRef* curr) {
+    // Wasm evaluation order: operands first, then target function ref.
+    std::vector<llvm::Value*> args;
+    args.reserve(curr->operands.size() + 1);
+    for (auto* op : curr->operands) {
+      llvm::Value* v = emit(op);
+      if (isTerminated()) {
+        return nullptr;
+      }
+      args.push_back(v);
+    }
+    llvm::Value* targetVal = emit(curr->target);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->target->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    args.push_back(targetVal);
+    HeapType ht = curr->target->type.getHeapType();
+    auto* callee = state.getOrCreateCallRefFunc(
+      ht, curr->isReturn, curr->target->type.isNonNullableRef());
+    auto* callInst = builder.CreateCall(callee, args);
+    if (!curr->isReturn && curr->target->type.isNonNullableRef()) {
+      if (auto it = state.wasmModule->indirectCallEffects.find(ht);
+          it != state.wasmModule->indirectCallEffects.end()) {
+        const auto* eff = it->second.get();
+        bool hasEH = state.wasmModule->features.hasExceptionHandling();
+        bool mayThrow = hasEH && eff->throws_;
+        if (!eff->suspends && !eff->mayNotReturn &&
+            (!eff->trap || state.options.trapsNeverHappen) && !mayThrow) {
+          callInst->addFnAttr(llvm::Attribute::WillReturn);
+        }
+      }
+    }
+    if (curr->isReturn) {
+      builder.CreateUnreachable();
+      return nullptr;
+    }
+    return curr->type == Type::none ? nullptr : static_cast<llvm::Value*>(callInst);
+  }
+
+  llvm::Value* emitThrow(Throw* curr) {
+    std::vector<llvm::Value*> args;
+    args.reserve(curr->operands.size());
+    for (auto* op : curr->operands) {
+      llvm::Value* v = emit(op);
+      if (isTerminated()) {
+        return nullptr;
+      }
+      args.push_back(v);
+    }
+    builder.CreateCall(state.getOrCreateThrowFunc(curr->tag), args);
+    builder.CreateUnreachable();
+    return nullptr;
+  }
+
+  llvm::Value* emitThrowRef(ThrowRef* curr) {
+    llvm::Value* exn = emit(curr->exnref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    builder.CreateCall(state.getOrCreateThrowRefFunc(curr->exnref->type), {exn});
+    builder.CreateUnreachable();
+    return nullptr;
+  }
+
+  llvm::Value* emitTupleMake(TupleMake* curr) {
+    std::vector<llvm::Value*> elems;
+    elems.reserve(curr->operands.size());
+    for (auto* op : curr->operands) {
+      llvm::Value* v = emit(op);
+      if (isTerminated()) {
+        return nullptr;
+      }
+      elems.push_back(v);
+    }
+    llvm::Value* agg = llvm::PoisonValue::get(state.toLLVMType(curr->type));
+    for (unsigned i = 0; i < elems.size(); ++i) {
+      agg = builder.CreateInsertValue(agg, elems[i], i);
+    }
+    return agg;
+  }
+
+  llvm::Value* emitTupleExtract(TupleExtract* curr) {
+    llvm::Value* tup = emit(curr->tuple);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    return builder.CreateExtractValue(tup, curr->index);
+  }
+
+  llvm::Value* emitRefNull(RefNull* curr) {
+    auto* ptrTy = llvm::cast<llvm::PointerType>(state.toLLVMType(curr->type));
+    return llvm::ConstantPointerNull::get(ptrTy);
+  }
+
+  llvm::Value* emitRefIsNull(RefIsNull* curr) {
+    llvm::Value* v = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* nullVal =
+      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(v->getType()));
+    return builder.CreateZExt(builder.CreateICmpEQ(v, nullVal),
+                              builder.getInt32Ty());
+  }
+
+  llvm::Value* emitRefFunc(RefFunc* curr) {
+    return builder.CreateCall(state.getOrCreateRefFuncFunc(curr->func, curr->type));
+  }
+
+  llvm::Value* emitRefEq(RefEq* curr) {
+    llvm::Value* l = emit(curr->left);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* r = emit(curr->right);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    return builder.CreateZExt(builder.CreateICmpEQ(l, r), builder.getInt32Ty());
+  }
+
+  llvm::Value* emitRefAs(RefAs* curr) {
+    llvm::Value* v = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->op == RefAsNonNull) {
+      if (curr->value->type.isBottomRef()) {
+        emitTrap();
+        return nullptr;
+      }
+      if (curr->value->type.isNonNullableRef()) {
+        return v;
+      }
+      auto* call = builder.CreateCall(
+        state.getOrCreateRefAsFunc(RefAsNonNull, curr->value->type, curr->type),
+        {v});
+      if (state.options.trapsNeverHappen) {
+        call->addFnAttr(llvm::Attribute::WillReturn);
+      }
+      return call;
+    }
+    return builder.CreateCall(
+      state.getOrCreateRefAsFunc(curr->op, curr->value->type, curr->type), {v});
+  }
+
+  llvm::Value* emitRefI31(RefI31* curr) {
+    llvm::Value* v = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    return builder.CreateCall(
+      state.getOrCreateRefI31Func(curr->type.getHeapType().getShared()), {v});
+  }
+
+  llvm::Value* emitI31Get(I31Get* curr) {
+    llvm::Value* v = emit(curr->i31);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->i31->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateI31GetFunc(curr->signed_,
+                                  curr->i31->type.getHeapType().getShared()),
+      {v});
+    if (curr->i31->type.isNonNullableRef() || state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitRefTest(RefTest* curr) {
+    llvm::Value* v = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    return builder.CreateCall(state.getOrCreateRefTestFunc(curr->castType), {v});
+  }
+
+  llvm::Value* emitRefCast(RefCast* curr) {
+    // Evaluation order: ref first, then desc (if present).
+    llvm::Value* v = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* descVal = nullptr;
+    if (curr->desc) {
+      descVal = emit(curr->desc);
+      if (isTerminated()) {
+        return nullptr;
+      }
+      if (curr->desc->type.isBottomRef()) {
+        emitTrap();
+        return nullptr;
+      }
+    }
+    if (!curr->desc && Type::isSubType(curr->ref->type, curr->type)) {
+      return v;
+    }
+    std::optional<Type> descTy =
+      curr->desc ? std::optional<Type>(curr->desc->type) : std::nullopt;
+    std::vector<llvm::Value*> args = {v};
+    if (descVal) {
+      args.push_back(descVal);
+    }
+    auto* call =
+      builder.CreateCall(state.getOrCreateRefCastFunc(curr->type, descTy), args);
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitRefGetDesc(RefGetDesc* curr) {
+    llvm::Value* v = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateRefGetDescFunc(curr->ref->type.getHeapType(), curr->type),
+      {v});
+    if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitBrOn(BrOn* curr) {
+    // Evaluation order: ref first, then desc (if present).
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* d = nullptr;
+    if (curr->desc) {
+      d = emit(curr->desc);
+      if (isTerminated()) {
+        return nullptr;
+      }
+      if (curr->desc->type.isBottomRef()) {
+        emitTrap();
+        return nullptr;
+      }
+    }
+
+    auto target = labels.at(curr->name);
+
+    // Helper: emit non-speculatable refinement cast/as_non_null after a branch
+    // check has already established the narrowed type.
+    auto refineAfterCheck = [&](llvm::Value* val,
+                                Type fromTy,
+                                Type toTy,
+                                bool isMatchBranch) -> llvm::Value* {
+      if (Type::isSubType(fromTy, toTy)) {
+        return val;
+      }
+      if (!isMatchBranch && toTy == fromTy.with(NonNullable)) {
+        auto* c = builder.CreateCall(
+          state.getOrCreateRefAsFunc(RefAsNonNull, fromTy, toTy), {val});
+        c->addFnAttr(llvm::Attribute::WillReturn);
+        return c;
+      }
+      std::optional<Type> descTy =
+        (isMatchBranch && curr->desc) ? std::optional<Type>(curr->desc->type)
+                                      : std::nullopt;
+      std::vector<llvm::Value*> args = {val};
+      if (descTy) {
+        args.push_back(d);
+      }
+      auto* c =
+        builder.CreateCall(state.getOrCreateRefCastFunc(toTy, descTy), args);
+      c->addFnAttr(llvm::Attribute::WillReturn);
+      return c;
+    };
+
+    if (curr->op == BrOnNull) {
+      if (curr->ref->type.isBottomRef()) {
+        builder.CreateBr(target.destBB);
+        return nullptr;
+      }
+      auto* nullVal =
+        llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(r->getType()));
+      llvm::Value* isNull = builder.CreateICmpEQ(r, nullVal);
+      auto* fallBB =
+        llvm::BasicBlock::Create(state.ctx, "bron.cont", state.llvmFunc);
+      builder.CreateCondBr(isNull, target.destBB, fallBB);
+      fallBB->moveAfter(&state.llvmFunc->back());
+      builder.SetInsertPoint(fallBB);
+      if (curr->ref->type.isNullableRef() && curr->type.isNonNullableRef()) {
+        auto* c = builder.CreateCall(
+          state.getOrCreateRefAsFunc(RefAsNonNull, curr->ref->type, curr->type),
+          {r});
+        c->addFnAttr(llvm::Attribute::WillReturn);
+        return c;
+      }
+      return r;
+    }
+
+    if (curr->op == BrOnNonNull) {
+      if (curr->ref->type.isBottomRef()) {
+        return nullptr;
+      }
+      auto* nullVal =
+        llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(r->getType()));
+      llvm::Value* isNonNull = builder.CreateICmpNE(r, nullVal);
+      auto* takenBB =
+        llvm::BasicBlock::Create(state.ctx, "bron.taken", state.llvmFunc);
+      auto* fallBB =
+        llvm::BasicBlock::Create(state.ctx, "bron.cont", state.llvmFunc);
+      builder.CreateCondBr(isNonNull, takenBB, fallBB);
+
+      builder.SetInsertPoint(takenBB);
+      llvm::Value* sentVal = r;
+      Type sentTy = curr->getSentType();
+      if (curr->ref->type.isNullableRef() && sentTy.isNonNullableRef()) {
+        auto* c = builder.CreateCall(
+          state.getOrCreateRefAsFunc(RefAsNonNull, curr->ref->type, sentTy),
+          {r});
+        c->addFnAttr(llvm::Attribute::WillReturn);
+        sentVal = c;
+      }
+      storeSlots(builder, target.valueSlots, sentVal);
+      builder.CreateBr(target.destBB);
+
+      fallBB->moveAfter(&state.llvmFunc->back());
+      builder.SetInsertPoint(fallBB);
+      return nullptr;
+    }
+
+    // BrOnCast / BrOnCastFail / BrOnCastDescEq / BrOnCastDescEqFail
+    llvm::CallInst* testCall = nullptr;
+    if (curr->desc) {
+      testCall = builder.CreateCall(
+        state.getOrCreateRefTestDescEqFunc(curr->castType, curr->desc->type),
+        {r, d});
+      if (curr->desc->type.isNonNullableRef() || state.options.trapsNeverHappen) {
+        testCall->addFnAttr(llvm::Attribute::WillReturn);
+      }
+    } else {
+      testCall =
+        builder.CreateCall(state.getOrCreateRefTestFunc(curr->castType), {r});
+    }
+
+    bool branchOnMatch =
+      (curr->op == BrOnCast || curr->op == BrOnCastDescEq);
+    llvm::Value* cond = branchOnMatch
+                          ? builder.CreateICmpNE(testCall, builder.getInt32(0))
+                          : builder.CreateICmpEQ(testCall, builder.getInt32(0));
+
+    auto* takenBB =
+      llvm::BasicBlock::Create(state.ctx, "bron.taken", state.llvmFunc);
+    auto* fallBB =
+      llvm::BasicBlock::Create(state.ctx, "bron.cont", state.llvmFunc);
+    builder.CreateCondBr(cond, takenBB, fallBB);
+
+    builder.SetInsertPoint(takenBB);
+    Type sentTy = curr->getSentType();
+    llvm::Value* sentVal =
+      refineAfterCheck(r, curr->ref->type, sentTy, branchOnMatch);
+    storeSlots(builder, target.valueSlots, sentVal);
+    builder.CreateBr(target.destBB);
+
+    fallBB->moveAfter(&state.llvmFunc->back());
+    builder.SetInsertPoint(fallBB);
+    return refineAfterCheck(r, curr->ref->type, curr->type, !branchOnMatch);
+  }
+
+  // ---- GC Structs ----
+
+  llvm::Value* emitStructNew(StructNew* curr) {
+    // Evaluation order: operands first, then descriptor (if any).
+    std::vector<llvm::Value*> args;
+    args.reserve(curr->operands.size() + (curr->desc ? 1 : 0));
+    for (auto* op : curr->operands) {
+      llvm::Value* v = emit(op);
+      if (isTerminated()) {
+        return nullptr;
+      }
+      args.push_back(v);
+    }
+    if (curr->desc) {
+      llvm::Value* descVal = emit(curr->desc);
+      if (isTerminated()) {
+        return nullptr;
+      }
+      if (curr->desc->type.isBottomRef()) {
+        emitTrap();
+        return nullptr;
+      }
+      args.push_back(descVal);
+    }
+    HeapType ht = curr->type.getHeapType();
+    auto* fn = state.getOrCreateStructNewFunc(
+      ht, curr->isWithDefault(), curr->desc != nullptr);
+    auto* call = builder.CreateCall(fn, args);
+    if (curr->desc &&
+        (curr->desc->type.isNonNullableRef() || state.options.trapsNeverHappen)) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitStructGet(StructGet* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    const Field& field = ht.getStruct().fields[curr->index];
+    auto* fn =
+      state.getOrCreateStructGetFunc(ht, curr->index, curr->signed_, curr->order);
+    auto* call = builder.CreateCall(fn, {r});
+    bool nonTrapping =
+      curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen;
+    bool isAtomicOrShared = curr->isAtomic() || ht.isShared();
+    if (nonTrapping) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!isAtomicOrShared && field.mutable_ == Mutable) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa,
+                        state.tbaa.getStructFieldTag(ht, curr->index));
+    }
+    return call;
+  }
+
+  llvm::Value* emitStructSet(StructSet* curr) {
+    // Evaluation order: ref first, then value.
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* v = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* fn = state.getOrCreateStructSetFunc(ht, curr->index, curr->order);
+    auto* call = builder.CreateCall(fn, {r, v});
+    if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!curr->isAtomic() && !ht.isShared()) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa,
+                        state.tbaa.getStructFieldTag(ht, curr->index));
+    }
+    return nullptr;
+  }
+
+  // ---- GC Arrays ----
+
+  llvm::Value* emitArrayNew(ArrayNew* curr) {
+    // Evaluation order: init (if present), then size.
+    std::vector<llvm::Value*> args;
+    if (curr->init) {
+      llvm::Value* initVal = emit(curr->init);
+      if (isTerminated()) {
+        return nullptr;
+      }
+      args.push_back(initVal);
+    }
+    llvm::Value* sizeVal = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    args.push_back(sizeVal);
+    HeapType ht = curr->type.getHeapType();
+    return builder.CreateCall(
+      state.getOrCreateArrayNewFunc(ht, curr->isWithDefault()), args);
+  }
+
+  llvm::Value* emitArrayNewData(ArrayNewData* curr) {
+    // Evaluation order: offset, then size.
+    llvm::Value* off = emit(curr->offset);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* size = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateArrayNewSegFunc(
+        OpaqueOpKind::ArrayNewData, curr->type.getHeapType(), curr->segment),
+      {off, size});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitArrayNewElem(ArrayNewElem* curr) {
+    llvm::Value* off = emit(curr->offset);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* size = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateArrayNewSegFunc(
+        OpaqueOpKind::ArrayNewElem, curr->type.getHeapType(), curr->segment),
+      {off, size});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitArrayNewFixed(ArrayNewFixed* curr) {
+    std::vector<llvm::Value*> args;
+    args.reserve(curr->values.size());
+    for (auto* v : curr->values) {
+      llvm::Value* lv = emit(v);
+      if (isTerminated()) {
+        return nullptr;
+      }
+      args.push_back(lv);
+    }
+    return builder.CreateCall(
+      state.getOrCreateArrayNewFixedFunc(
+        curr->type.getHeapType(), static_cast<Index>(curr->values.size())),
+      args);
+  }
+
+  llvm::Value* emitArrayGet(ArrayGet* curr) {
+    // Evaluation order: ref, then index.
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* idx = emit(curr->index);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    const Field& elem = ht.getArray().element;
+    auto* call = builder.CreateCall(
+      state.getOrCreateArrayGetFunc(ht, curr->signed_, curr->order), {r, idx});
+    bool isAtomicOrShared = curr->isAtomic() || ht.isShared();
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!isAtomicOrShared && elem.mutable_ == Mutable) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
+    }
+    return call;
+  }
+
+  llvm::Value* emitArraySet(ArraySet* curr) {
+    // Evaluation order: ref, index, value.
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* idx = emit(curr->index);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateArraySetFunc(ht, curr->order), {r, idx, val});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!curr->isAtomic() && !ht.isShared()) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
+    }
+    return nullptr;
+  }
+
+  llvm::Value* emitArrayLoad(ArrayLoad* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* idx = emit(curr->index);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateArrayLoadFunc(
+        ht, curr->bytes, curr->signed_, curr->offset, curr->align, curr->type),
+      {r, idx});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!ht.isShared() && ht.getArray().element.mutable_ == Mutable) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
+    }
+    return call;
+  }
+
+  llvm::Value* emitArrayStore(ArrayStore* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* idx = emit(curr->index);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateArrayStoreFunc(
+        ht, curr->bytes, curr->offset, curr->align, curr->value->type),
+      {r, idx, val});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!ht.isShared()) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
+    }
+    return nullptr;
+  }
+
+  llvm::Value* emitArrayLen(ArrayLen* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateArrayLenFunc(curr->ref->type.getHeapType().getShared()),
+      {r});
+    if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitArrayCopy(ArrayCopy* curr) {
+    // Evaluation order: destRef, destIndex, srcRef, srcIndex, length.
+    llvm::Value* dst = emit(curr->destRef);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* dstIdx = emit(curr->destIndex);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* src = emit(curr->srcRef);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* srcIdx = emit(curr->srcIndex);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* len = emit(curr->length);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->destRef->type.isBottomRef() || curr->srcRef->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType dstHT = curr->destRef->type.getHeapType();
+    HeapType srcHT = curr->srcRef->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateArrayCopyFunc(dstHT, srcHT),
+      {dst, dstIdx, src, srcIdx, len});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!dstHT.isShared() && !srcHT.isShared() && dstHT == srcHT) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(dstHT));
+    }
+    return nullptr;
+  }
+
+  llvm::Value* emitArrayFill(ArrayFill* curr) {
+    // Evaluation order: ref, index, value, size.
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* idx = emit(curr->index);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* sz = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* call =
+      builder.CreateCall(state.getOrCreateArrayFillFunc(ht), {r, idx, val, sz});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!ht.isShared()) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
+    }
+    return nullptr;
+  }
+
+  llvm::Value* emitArrayInitData(ArrayInitData* curr) {
+    // Evaluation order: ref, index, offset, size.
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* idx = emit(curr->index);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* off = emit(curr->offset);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* sz = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateArrayInitSegFunc(
+        OpaqueOpKind::ArrayInitData, ht, curr->segment),
+      {r, idx, off, sz});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!ht.isShared()) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
+    }
+    return nullptr;
+  }
+
+  llvm::Value* emitArrayInitElem(ArrayInitElem* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* idx = emit(curr->index);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* off = emit(curr->offset);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* sz = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType ht = curr->ref->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateArrayInitSegFunc(
+        OpaqueOpKind::ArrayInitElem, ht, curr->segment),
+      {r, idx, off, sz});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!ht.isShared()) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
+    }
+    return nullptr;
+  }
+
+  // ---- Tables ----
+
+  llvm::Value* emitTableGet(TableGet* curr) {
+    llvm::Value* idx = emit(curr->index);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call =
+      builder.CreateCall(state.getOrCreateTableGetFunc(curr->table), {idx});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    call->setMetadata(llvm::LLVMContext::MD_tbaa,
+                      state.tbaa.getTableTag(curr->table));
+    return call;
+  }
+
+  llvm::Value* emitTableSet(TableSet* curr) {
+    llvm::Value* idx = emit(curr->index);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(state.getOrCreateTableSetFunc(curr->table),
+                                    {idx, val});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    call->setMetadata(llvm::LLVMContext::MD_tbaa,
+                      state.tbaa.getTableTag(curr->table));
+    return nullptr;
+  }
+
+  llvm::Value* emitTableSize(TableSize* curr) {
+    return builder.CreateCall(state.getOrCreateTableSizeFunc(curr->table));
+  }
+
+  llvm::Value* emitTableGrow(TableGrow* curr) {
+    // Evaluation order: value, then delta.
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* delta = emit(curr->delta);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    return builder.CreateCall(state.getOrCreateTableGrowFunc(curr->table),
+                              {val, delta});
+  }
+
+  llvm::Value* emitTableFill(TableFill* curr) {
+    // Evaluation order: dest, value, size.
+    llvm::Value* dest = emit(curr->dest);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* val = emit(curr->value);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* sz = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(state.getOrCreateTableFillFunc(curr->table),
+                                    {dest, val, sz});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    call->setMetadata(llvm::LLVMContext::MD_tbaa,
+                      state.tbaa.getTableTag(curr->table));
+    return nullptr;
+  }
+
+  llvm::Value* emitTableCopy(TableCopy* curr) {
+    // Evaluation order: dest, source, size.
+    llvm::Value* dest = emit(curr->dest);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* src = emit(curr->source);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* sz = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateTableCopyFunc(curr->destTable, curr->sourceTable),
+      {dest, src, sz});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (curr->destTable == curr->sourceTable) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa,
+                        state.tbaa.getTableTag(curr->destTable));
+    }
+    return nullptr;
+  }
+
+  llvm::Value* emitTableInit(TableInit* curr) {
+    // Evaluation order: dest, offset, size.
+    llvm::Value* dest = emit(curr->dest);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* off = emit(curr->offset);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* sz = emit(curr->size);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(
+      state.getOrCreateTableInitFunc(curr->table, curr->segment),
+      {dest, off, sz});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    call->setMetadata(llvm::LLVMContext::MD_tbaa,
+                      state.tbaa.getTableTag(curr->table));
+    return nullptr;
+  }
+
+  llvm::Value* emitElemDrop(ElemDrop* curr) {
+    builder.CreateCall(state.getOrCreateElemDropFunc(curr->segment));
+    return nullptr;
+  }
+
+  // ---- Strings ----
+
+  llvm::Value* emitStringNew(StringNew* curr) {
+    // Evaluation order: ref, then start (if any), then end (if any).
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->op == StringNewFromCodePoint) {
+      auto* call = builder.CreateCall(
+        state.getOrCreateStringNewFunc(curr->op, std::nullopt), {r});
+      if (state.options.trapsNeverHappen) {
+        call->addFnAttr(llvm::Attribute::WillReturn);
+      }
+      return call;
+    }
+    llvm::Value* start = emit(curr->start);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* end = emit(curr->end);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType arrHT = curr->ref->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateStringNewFunc(curr->op, arrHT), {r, start, end});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!arrHT.isShared()) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa,
+                        state.tbaa.getArrayTag(arrHT));
+    }
+    return call;
+  }
+
+  llvm::Value* emitStringConst(StringConst* curr) {
+    return builder.CreateCall(state.getOrCreateStringConstFunc(curr->string));
+  }
+
+  llvm::Value* emitStringMeasure(StringMeasure* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    auto* call =
+      builder.CreateCall(state.getOrCreateStringMeasureFunc(curr->op), {r});
+    if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitStringEncode(StringEncode* curr) {
+    // Evaluation order: str, array, start.
+    llvm::Value* s = emit(curr->str);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* arr = emit(curr->array);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* start = emit(curr->start);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->str->type.isBottomRef() || curr->array->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    HeapType arrHT = curr->array->type.getHeapType();
+    auto* call = builder.CreateCall(
+      state.getOrCreateStringEncodeFunc(curr->op, arrHT), {s, arr, start});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    if (!arrHT.isShared()) {
+      call->setMetadata(llvm::LLVMContext::MD_tbaa,
+                        state.tbaa.getArrayTag(arrHT));
+    }
+    return call;
+  }
+
+  llvm::Value* emitStringConcat(StringConcat* curr) {
+    llvm::Value* l = emit(curr->left);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* r = emit(curr->right);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->left->type.isBottomRef() || curr->right->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    auto* call =
+      builder.CreateCall(state.getOrCreateStringConcatFunc(), {l, r});
+    if ((curr->left->type.isNonNullableRef() &&
+         curr->right->type.isNonNullableRef()) ||
+        state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitStringEq(StringEq* curr) {
+    llvm::Value* l = emit(curr->left);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* r = emit(curr->right);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->op == StringEqCompare &&
+        (curr->left->type.isBottomRef() || curr->right->type.isBottomRef())) {
+      emitTrap();
+      return nullptr;
+    }
+    auto* call =
+      builder.CreateCall(state.getOrCreateStringEqFunc(curr->op), {l, r});
+    if (curr->op == StringEqCompare &&
+        ((curr->left->type.isNonNullableRef() &&
+          curr->right->type.isNonNullableRef()) ||
+         state.options.trapsNeverHappen)) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitStringTest(StringTest* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    return builder.CreateCall(state.getOrCreateStringTestFunc(), {r});
+  }
+
+  llvm::Value* emitStringWTF16Get(StringWTF16Get* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* pos = emit(curr->pos);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    auto* call =
+      builder.CreateCall(state.getOrCreateStringWTF16GetFunc(), {r, pos});
+    if (state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
+  llvm::Value* emitStringSliceWTF(StringSliceWTF* curr) {
+    llvm::Value* r = emit(curr->ref);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* start = emit(curr->start);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    llvm::Value* end = emit(curr->end);
+    if (isTerminated()) {
+      return nullptr;
+    }
+    if (curr->ref->type.isBottomRef()) {
+      emitTrap();
+      return nullptr;
+    }
+    auto* call = builder.CreateCall(state.getOrCreateStringSliceWTFFunc(),
+                                    {r, start, end});
+    if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
+      call->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    return call;
+  }
+
   llvm::Value* emitBlock(Block* curr) {
     if (!curr->name.is()) {
       llvm::Value* lastVal = nullptr;
@@ -764,9 +2218,7 @@ struct Lowerer {
 
     auto* afterBB =
       llvm::BasicBlock::Create(state.ctx, curr->name.toString(), state.llvmFunc);
-    llvm::Type* valTy =
-      curr->type.isConcrete() ? state.toLLVMType(curr->type) : nullptr;
-    llvm::AllocaInst* slot = valTy ? createEntryAlloca(valTy) : nullptr;
+    SlotList slots = createSlots(curr->type);
 
     auto prevIt = labels.find(curr->name);
     bool hadPrev = prevIt != labels.end();
@@ -774,7 +2226,7 @@ struct Lowerer {
     if (hadPrev) {
       prevTarget = prevIt->second;
     }
-    labels[curr->name] = LabelTarget{afterBB, slot, valTy, false};
+    labels[curr->name] = LabelTarget{afterBB, slots, curr->type, false};
 
     llvm::Value* lastVal = nullptr;
     for (auto* child : curr->list) {
@@ -785,9 +2237,8 @@ struct Lowerer {
     }
 
     if (!isTerminated()) {
-      if (slot) {
-        assert(lastVal);
-        builder.CreateStore(lastVal, slot);
+      if (!slots.empty()) {
+        storeSlots(builder, slots, lastVal);
       }
       builder.CreateBr(afterBB);
     }
@@ -805,7 +2256,7 @@ struct Lowerer {
 
     afterBB->moveAfter(&state.llvmFunc->back());
     builder.SetInsertPoint(afterBB);
-    return slot ? builder.CreateLoad(valTy, slot) : nullptr;
+    return loadSlots(slots, curr->type);
   }
 
   llvm::Value* emitIf(If* curr) {
@@ -822,18 +2273,15 @@ struct Lowerer {
     auto* afterBB =
       llvm::BasicBlock::Create(state.ctx, "if.end", state.llvmFunc);
 
-    llvm::Type* valTy =
-      curr->type.isConcrete() ? state.toLLVMType(curr->type) : nullptr;
-    llvm::AllocaInst* slot = valTy ? createEntryAlloca(valTy) : nullptr;
+    SlotList slots = createSlots(curr->type);
 
     builder.CreateCondBr(condBool, thenBB, elseBB ? elseBB : afterBB);
 
     builder.SetInsertPoint(thenBB);
     llvm::Value* thenVal = emit(curr->ifTrue);
     if (!isTerminated()) {
-      if (slot) {
-        assert(thenVal);
-        builder.CreateStore(thenVal, slot);
+      if (!slots.empty()) {
+        storeSlots(builder, slots, thenVal);
       }
       builder.CreateBr(afterBB);
     }
@@ -843,9 +2291,8 @@ struct Lowerer {
       builder.SetInsertPoint(elseBB);
       llvm::Value* elseVal = emit(curr->ifFalse);
       if (!isTerminated()) {
-        if (slot) {
-          assert(elseVal);
-          builder.CreateStore(elseVal, slot);
+        if (!slots.empty()) {
+          storeSlots(builder, slots, elseVal);
         }
         builder.CreateBr(afterBB);
       }
@@ -858,7 +2305,7 @@ struct Lowerer {
 
     afterBB->moveAfter(&state.llvmFunc->back());
     builder.SetInsertPoint(afterBB);
-    return slot ? builder.CreateLoad(valTy, slot) : nullptr;
+    return loadSlots(slots, curr->type);
   }
 
   llvm::Value* emitLoop(Loop* curr) {
@@ -877,7 +2324,7 @@ struct Lowerer {
       if (hadPrev) {
         prevTarget = prevIt->second;
       }
-      labels[curr->name] = LabelTarget{loopBB, nullptr, nullptr, true};
+      labels[curr->name] = LabelTarget{loopBB, {}, Type::none, true};
     }
 
     llvm::Value* val = emit(curr->body);
@@ -906,8 +2353,8 @@ struct Lowerer {
     auto target = labels.at(curr->name);
 
     if (!cond) {
-      if (target.valueSlot && val) {
-        builder.CreateStore(val, target.valueSlot);
+      if (!target.valueSlots.empty() && val) {
+        storeSlots(builder, target.valueSlots, val);
       }
       builder.CreateBr(target.destBB);
       return nullptr;
@@ -916,12 +2363,12 @@ struct Lowerer {
     llvm::Value* condBool = builder.CreateICmpNE(cond, builder.getInt32(0));
     auto* fallthroughBB =
       llvm::BasicBlock::Create(state.ctx, "br.cont", state.llvmFunc);
-    if (target.valueSlot && val) {
+    if (!target.valueSlots.empty() && val) {
       auto* takenBB =
         llvm::BasicBlock::Create(state.ctx, "br.taken", state.llvmFunc);
       builder.CreateCondBr(condBool, takenBB, fallthroughBB);
       builder.SetInsertPoint(takenBB);
-      builder.CreateStore(val, target.valueSlot);
+      storeSlots(builder, target.valueSlots, val);
       builder.CreateBr(target.destBB);
     } else {
       builder.CreateCondBr(condBool, target.destBB, fallthroughBB);
@@ -948,11 +2395,11 @@ struct Lowerer {
       }
       auto target = labels.at(targetName);
       llvm::BasicBlock* dest = target.destBB;
-      if (target.valueSlot && val) {
+      if (!target.valueSlots.empty() && val) {
         auto* trampBB =
           llvm::BasicBlock::Create(state.ctx, "sw.tramp", state.llvmFunc);
         llvm::IRBuilder<> trampBuilder(trampBB);
-        trampBuilder.CreateStore(val, target.valueSlot);
+        storeSlots(trampBuilder, target.valueSlots, val);
         trampBuilder.CreateBr(target.destBB);
         dest = trampBB;
       }
@@ -982,7 +2429,7 @@ struct Lowerer {
   }
 
   llvm::Value* emitLocalGet(LocalGet* curr) {
-    return builder.CreateLoad(localTypes[curr->index], localAllocas[curr->index]);
+    return loadSlots(localAllocas[curr->index], localWasmTypes[curr->index]);
   }
 
   llvm::Value* emitLocalSet(LocalSet* curr) {
@@ -990,7 +2437,7 @@ struct Lowerer {
     if (isTerminated()) {
       return nullptr;
     }
-    builder.CreateStore(val, localAllocas[curr->index]);
+    storeSlots(builder, localAllocas[curr->index], val);
     return curr->isTee() ? val : nullptr;
   }
 
@@ -1012,6 +2459,16 @@ struct Lowerer {
       return nullptr;
     }
     llvm::Value* condBool = builder.CreateICmpNE(c, builder.getInt32(0));
+    if (curr->type.isTuple()) {
+      llvm::Value* agg = llvm::PoisonValue::get(state.toLLVMType(curr->type));
+      for (unsigned i = 0; i < curr->type.size(); ++i) {
+        llvm::Value* te = builder.CreateExtractValue(t, i);
+        llvm::Value* fe = builder.CreateExtractValue(f, i);
+        agg = builder.CreateInsertValue(
+          agg, builder.CreateSelect(condBool, te, fe), i);
+      }
+      return agg;
+    }
     return builder.CreateSelect(condBool, t, f);
   }
 
@@ -1374,8 +2831,17 @@ struct Lowerer {
       fnTy, llvm::Function::ExternalLinkage, func->name.toString(), &state.llvmMod);
     // Do NOT add mustprogress: Wasm infinite loops are well-defined.
     state.llvmFunc->addFnAttr("no-builtins");
+    state.llvmFunc->addFnAttr("instcombine-no-verify-fixpoint");
     if (!state.options.lowMemoryUnused) {
       state.llvmFunc->addFnAttr(llvm::Attribute::NullPointerIsValid);
+    }
+    if (func->getResults().isNonNullableRef()) {
+      state.llvmFunc->addRetAttr(llvm::Attribute::NonNull);
+    }
+    for (Index i = 0; i < func->getNumParams(); ++i) {
+      if (func->getLocalType(i).isNonNullableRef()) {
+        state.llvmFunc->addParamAttr(i, llvm::Attribute::NonNull);
+      }
     }
 
     entryBB = llvm::BasicBlock::Create(state.ctx, "entry", state.llvmFunc);
@@ -1383,16 +2849,37 @@ struct Lowerer {
 
     Index numLocals = func->getNumLocals();
     localAllocas.resize(numLocals);
-    localTypes.resize(numLocals);
+    localWasmTypes.resize(numLocals);
     for (Index i = 0; i < numLocals; ++i) {
-      llvm::Type* ty = state.toLLVMType(func->getLocalType(i));
-      localTypes[i] = ty;
-      localAllocas[i] =
-        builder.CreateAlloca(ty, nullptr, "loc" + std::to_string(i));
-      if (func->isParam(i)) {
-        builder.CreateStore(state.llvmFunc->getArg(i), localAllocas[i]);
+      Type lt = func->getLocalType(i);
+      localWasmTypes[i] = lt;
+      if (lt.isTuple()) {
+        for (Index j = 0; j < lt.size(); ++j) {
+          localAllocas[i].push_back(builder.CreateAlloca(
+            state.toLLVMType(lt[j]),
+            nullptr,
+            "loc" + std::to_string(i) + "." + std::to_string(j)));
+        }
       } else {
-        builder.CreateStore(llvm::Constant::getNullValue(ty), localAllocas[i]);
+        localAllocas[i].push_back(builder.CreateAlloca(
+          state.toLLVMType(lt), nullptr, "loc" + std::to_string(i)));
+      }
+    }
+    for (Index i = 0; i < numLocals; ++i) {
+      Type lt = localWasmTypes[i];
+      if (func->isParam(i)) {
+        storeSlots(builder, localAllocas[i], state.llvmFunc->getArg(i));
+      } else if (lt.isTuple()) {
+        for (Index j = 0; j < lt.size(); ++j) {
+          if (lt[j].isDefaultable()) {
+            builder.CreateStore(
+              llvm::Constant::getNullValue(state.toLLVMType(lt[j])),
+              localAllocas[i][j]);
+          }
+        }
+      } else if (lt.isDefaultable()) {
+        builder.CreateStore(llvm::Constant::getNullValue(state.toLLVMType(lt)),
+                            localAllocas[i][0]);
       }
     }
 

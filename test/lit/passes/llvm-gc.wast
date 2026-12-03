@@ -1,0 +1,142 @@
+;; REQUIRES: llvm-opt
+;; RUN: wasm-opt %s --all-features --llvm -S -o - | filecheck %s
+;; RUN: wasm-opt %s --all-features --fuzz-exec --llvm -o /dev/null
+
+(module
+ (type $pair (sub (struct (field $a (mut i32)) (field $b (mut i32)))))
+ (type $imm_pair (struct (field $x i32) (field $y i32)))
+ (type $arr_i32 (array (mut i32)))
+ (memory $mem 1 10)
+ (table $tbl 4 funcref)
+ (global $escaped (mut (ref null $pair)) (ref.null none))
+ (tag $exn (param i32))
+
+ ;; 1. Mutable struct.get CSE across linear memory store AND across struct.set
+ ;;    of a different field on the SAME struct!
+ ;; CHECK:      (func $gc-struct-cse (
+ ;; CHECK:       (struct.get $pair $a
+ ;; CHECK:       (i32.store
+ ;; CHECK:       (struct.set $pair $b
+ ;; CHECK-NOT:   struct.get
+ ;; CHECK:       (i32.shl
+ (func $gc-struct-cse (export "gc_struct_cse") (param $s (ref $pair)) (param $p i32) (result i32)
+  (local $v i32)
+  (local.set $v (struct.get $pair $a (local.get $s)))
+  (i32.store (local.get $p) (i32.const 42))
+  (struct.set $pair $b (local.get $s) (i32.const 99))
+  (i32.add (local.get $v) (struct.get $pair $a (local.get $s)))
+ )
+
+ ;; 2. Mutable struct.get CSE across LIVE struct.set on an escaping fresh
+ ;;    noalias struct.new!
+ ;; CHECK:      (func $gc-noalias-alloc (
+ ;; CHECK:       (struct.get $pair $a
+ ;; CHECK:       (struct.set $pair $a
+ ;; CHECK:        (local.tee
+ ;; CHECK:         (struct.new $pair
+ ;; CHECK:       (global.set $escaped
+ ;; CHECK-NOT:   struct.get
+ ;; CHECK:       (i32.shl
+ (func $gc-noalias-alloc (export "gc_noalias_alloc") (param $s (ref $pair)) (result i32)
+  (local $v i32)
+  (local $fresh (ref $pair))
+  (local.set $v (struct.get $pair $a (local.get $s)))
+  (local.set $fresh (struct.new $pair (i32.const 1) (i32.const 2)))
+  (struct.set $pair $a (local.get $fresh) (i32.const 77))
+  (global.set $escaped (local.get $fresh))
+  (i32.add (local.get $v) (struct.get $pair $a (local.get $s)))
+ )
+
+ ;; 3. Two struct.new allocations MUST NOT be CSE'd (ref.eq must return 0!).
+ ;; CHECK:      (func $gc-alloc-identity (
+ ;; CHECK:       (ref.eq
+ ;; CHECK:        (struct.new $imm_pair
+ ;; CHECK:        (struct.new $imm_pair
+ (func $gc-alloc-identity (export "gc_alloc_identity") (result i32)
+  (ref.eq
+   (struct.new $imm_pair (i32.const 1) (i32.const 2))
+   (struct.new $imm_pair (i32.const 1) (i32.const 2))
+  )
+ )
+
+ ;; 4. Nonnull folding: ref.is_null on non-nullable param folds to 0!
+ ;; CHECK:      (func $gc-nonnull-fold (
+ ;; CHECK-NEXT:  (i32.const 0)
+ (func $gc-nonnull-fold (export "gc_nonnull_fold") (param $s (ref $pair)) (result i32)
+  (ref.is_null (local.get $s))
+ )
+
+ ;; 5. ref.eq(x, x) folds to 1!
+ ;; CHECK:      (func $gc-ref-eq-self (
+ ;; CHECK-NEXT:  (i32.const 1)
+ (func $gc-ref-eq-self (export "gc_ref_eq_self") (param $x eqref) (result i32)
+  (ref.eq (local.get $x) (local.get $x))
+ )
+
+ ;; 6. i31.get_u range [0, 2^31): signed < 0 folds to 0!
+ ;; CHECK:      (func $gc-i31-range (
+ ;; CHECK-NEXT:  (i32.const 0)
+ (func $gc-i31-range (export "gc_i31_range") (param $x (ref i31)) (result i32)
+  (i32.lt_s (i31.get_u (local.get $x)) (i32.const 0))
+ )
+
+ ;; 7. br_on_null + non-nullable local + struct.get.
+ ;; CHECK:      (func $gc-br-on-null (
+ ;; CHECK:       (ref.is_null
+ ;; CHECK:       (struct.get $pair $a
+ (func $gc-br-on-null (export "gc_br_on_null") (param $s (ref null $pair)) (result i32)
+  (local $nn (ref $pair))
+  (block $is_null
+   (local.set $nn (br_on_null $is_null (local.get $s)))
+   (return (struct.get $pair $a (local.get $nn)))
+  )
+  (i32.const -1)
+ )
+
+ ;; 8. br_on_cast + struct.get on refined ref.
+ ;; CHECK:      (func $gc-br-on-cast (
+ ;; CHECK:       (ref.test (ref $pair)
+ ;; CHECK:       (struct.get $pair $a
+ (func $gc-br-on-cast (export "gc_br_on_cast") (param $x anyref) (result i32)
+  (block $matched (result (ref $pair))
+   (drop (br_on_cast $matched anyref (ref $pair) (local.get $x)))
+   (return (i32.const 0))
+  )
+  (struct.get $pair $a)
+ )
+
+ ;; 9. Multivalue tuple arithmetic & return.
+ ;; CHECK:      (func $tuple-swap-add (
+ ;; CHECK:       (tuple.make 2
+ (func $tuple-swap-add (export "tuple_swap_add") (param $x i32) (param $y i32) (result i32 i32)
+  (local $t (tuple i32 i32))
+  (local.set $t (tuple.make 2 (i32.add (local.get $x) (i32.const 1)) (i32.add (local.get $y) (i32.const 2))))
+  (tuple.make 2 (tuple.extract 2 1 (local.get $t)) (tuple.extract 2 0 (local.get $t)))
+ )
+
+ ;; 10. table.size CSE across linear memory store.
+ ;; CHECK:      (func $table-size-cse (
+ ;; CHECK:       (i32.store
+ ;; CHECK:       (i32.shl
+ ;; CHECK:        (table.size $tbl)
+ (func $table-size-cse (export "table_size_cse") (param $p i32) (result i32)
+  (local $n i32)
+  (local.set $n (table.size $tbl))
+  (i32.store (local.get $p) (i32.const 5))
+  (i32.add (local.get $n) (table.size $tbl))
+ )
+
+ ;; 11. try_table function is cleanly skipped (body left untouched).
+ ;; CHECK:      (func $skip-try-table (
+ ;; CHECK:       (try_table
+ (func $skip-try-table (export "skip_try_table") (param $x i32) (result i32)
+  (block $caught (result i32)
+   (try_table (catch $exn $caught)
+    (if (local.get $x)
+     (then (throw $exn (i32.const 42)))
+    )
+    (return (i32.add (local.get $x) (i32.const 0)))
+   )
+  )
+ )
+)

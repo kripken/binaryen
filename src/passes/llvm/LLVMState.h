@@ -31,6 +31,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/Attributes.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -50,11 +51,20 @@ namespace wasm::LLVMBridge {
 //   0:      LLVM stack allocas
 //   1..8:   Wasm linear memories (index 0..7)
 //   9:      Wasm globals
-//   10..14: Unshared Wasm reference hierarchies (Phase 3)
-//   20..24: Shared Wasm reference hierarchies (Phase 3)
+//   10..15: Unshared Wasm reference hierarchies:
+//           10 = any, 11 = func, 12 = ext, 13 = exn, 14 = cont, 15 = waitqueue
+//   20..25: Shared Wasm reference hierarchies (same order + 10)
 constexpr unsigned kFirstMemAddrSpace = 1;
 constexpr unsigned kMaxLinearMemories = 8;
 constexpr unsigned kGlobalAddrSpace = 9;
+
+constexpr unsigned kRefAnyAS = 10;
+constexpr unsigned kRefFuncAS = 11;
+constexpr unsigned kRefExtAS = 12;
+constexpr unsigned kRefExnAS = 13;
+constexpr unsigned kRefContAS = 14;
+constexpr unsigned kRefWaitqueueAS = 15;
+constexpr unsigned kSharedRefOffset = 10;
 
 inline bool isLinearMemAddrSpace(unsigned as) {
   return as >= kFirstMemAddrSpace && as < kFirstMemAddrSpace + kMaxLinearMemories;
@@ -63,6 +73,104 @@ inline bool isLinearMemAddrSpace(unsigned as) {
 inline unsigned linearMemIndex(unsigned as) {
   assert(isLinearMemAddrSpace(as));
   return as - kFirstMemAddrSpace;
+}
+
+inline bool isRefAddrSpace(unsigned as) {
+  return (as >= kRefAnyAS && as <= kRefWaitqueueAS) ||
+         (as >= kRefAnyAS + kSharedRefOffset &&
+          as <= kRefWaitqueueAS + kSharedRefOffset);
+}
+
+inline bool isSharedRefAddrSpace(unsigned as) {
+  assert(isRefAddrSpace(as));
+  return as >= kRefAnyAS + kSharedRefOffset;
+}
+
+inline unsigned refAddrSpaceForHeapType(HeapType ht) {
+  unsigned base = 0;
+  switch (ht.getUnsharedTop()) {
+    case HeapType::any:
+      base = kRefAnyAS;
+      break;
+    case HeapType::func:
+      base = kRefFuncAS;
+      break;
+    case HeapType::ext:
+      base = kRefExtAS;
+      break;
+    case HeapType::exn:
+      base = kRefExnAS;
+      break;
+    case HeapType::cont:
+      base = kRefContAS;
+      break;
+    case HeapType::waitqueue:
+      base = kRefWaitqueueAS;
+      break;
+    default:
+      WASM_UNREACHABLE("unexpected top heap type");
+  }
+  return ht.isShared() ? base + kSharedRefOffset : base;
+}
+
+inline HeapType::BasicHeapType bottomHeapTypeForRefAddrSpace(unsigned as) {
+  assert(isRefAddrSpace(as));
+  bool shared = isSharedRefAddrSpace(as);
+  unsigned base = shared ? as - kSharedRefOffset : as;
+  HeapType::BasicHeapType unshared = HeapType::none;
+  switch (base) {
+    case kRefAnyAS:
+      unshared = HeapType::none;
+      break;
+    case kRefFuncAS:
+      unshared = HeapType::nofunc;
+      break;
+    case kRefExtAS:
+      unshared = HeapType::noext;
+      break;
+    case kRefExnAS:
+      unshared = HeapType::noexn;
+      break;
+    case kRefContAS:
+      unshared = HeapType::nocont;
+      break;
+    case kRefWaitqueueAS:
+      unshared = HeapType::nowaitqueue;
+      break;
+    default:
+      WASM_UNREACHABLE("unexpected ref address space");
+  }
+  return HeapType(unshared).getBasic(shared ? Shared : Unshared);
+}
+
+inline HeapType::BasicHeapType topHeapTypeForRefAddrSpace(unsigned as) {
+  assert(isRefAddrSpace(as));
+  bool shared = isSharedRefAddrSpace(as);
+  unsigned base = shared ? as - kSharedRefOffset : as;
+  HeapType::BasicHeapType unshared = HeapType::any;
+  switch (base) {
+    case kRefAnyAS:
+      unshared = HeapType::any;
+      break;
+    case kRefFuncAS:
+      unshared = HeapType::func;
+      break;
+    case kRefExtAS:
+      unshared = HeapType::ext;
+      break;
+    case kRefExnAS:
+      unshared = HeapType::exn;
+      break;
+    case kRefContAS:
+      unshared = HeapType::cont;
+      break;
+    case kRefWaitqueueAS:
+      unshared = HeapType::waitqueue;
+      break;
+    default:
+      WASM_UNREACHABLE("unexpected ref address space");
+  }
+  return HeapType(unshared).getBasic(shared ? Shared : Unshared);
 }
 
 enum class OpaqueOpKind {
@@ -86,23 +194,85 @@ enum class OpaqueOpKind {
   ReturnCall,
   CallIndirect,
   ReturnCallIndirect,
+  CallRef,
+  ReturnCallRef,
+  Throw,
+  ThrowRef,
+  RefFunc,
+  RefAs,
+  RefI31,
+  I31Get,
+  RefTest,
+  RefTestDescEq,
+  RefCast,
+  RefGetDesc,
+  StructNew,
+  StructGet,
+  StructSet,
+  ArrayNew,
+  ArrayNewData,
+  ArrayNewElem,
+  ArrayNewFixed,
+  ArrayGet,
+  ArraySet,
+  ArrayLoad,
+  ArrayStore,
+  ArrayLen,
+  ArrayCopy,
+  ArrayFill,
+  ArrayInitData,
+  ArrayInitElem,
+  TableGet,
+  TableSet,
+  TableSize,
+  TableGrow,
+  TableFill,
+  TableCopy,
+  TableInit,
+  ElemDrop,
+  StringNew,
+  StringConst,
+  StringMeasure,
+  StringEncode,
+  StringConcat,
+  StringEq,
+  StringTest,
+  StringWTF16Get,
+  StringSliceWTF,
 };
 
 struct OpaqueOpInfo {
-  OpaqueOpKind kind;
+  OpaqueOpKind kind = OpaqueOpKind::Trap;
   Type resultType = Type::none;
+  Type targetType = Type::none; // castType for RefTest/RefCast/RefTestDescEq
   UnaryOp unaryOp = InvalidUnary;
-  Name name;          // target function, memory, table, or segment
-  Name secondaryName; // source memory (MemoryCopy) or segment (MemoryInit)
-  HeapType heapType;  // signature for CallIndirect
+  RefAsOp refAsOp = RefAsNonNull;
+  StringNewOp stringNewOp = StringNewFromCodePoint;
+  StringMeasureOp stringMeasureOp = StringMeasureUTF8;
+  StringEncodeOp stringEncodeOp = StringEncodeLossyUTF8Array;
+  StringEqOp stringEqOp = StringEqEqual;
+  Name name;          // target function, memory, table, segment, tag, string
+  Name secondaryName; // source memory/table or segment
+  HeapType heapType;          // sig, struct, array, described type
+  HeapType secondaryHeapType; // src array for ArrayCopy
+  Index fieldIdx = 0;         // StructGet/StructSet field index or ArrayNewFixed count
   unsigned memIdx = 0;
+  uint8_t bytes = 0;
+  Address offset = 0;
+  Address align = 0;
+  MemoryOrder order = MemoryOrder::Unordered;
+  Shareability share = Unshared;
   bool is64 = false;
+  bool signed_ = false;
+  bool isWithDefault = false;
+  bool hasDesc = false;
 };
 
 struct TBAABuilder {
   llvm::LLVMContext& ctx;
   llvm::MDBuilder mdb;
   llvm::MDNode* root = nullptr;
+  std::unordered_map<std::string, llvm::MDNode*> scalarNodes;
   std::unordered_map<std::string, llvm::MDNode*> accessTags;
 
   explicit TBAABuilder(llvm::LLVMContext& ctx) : ctx(ctx), mdb(ctx) {
@@ -125,6 +295,66 @@ struct TBAABuilder {
 
   llvm::MDNode* getGlobalTag(Name globalName) {
     return getAccessTag("global:" + globalName.toString());
+  }
+
+  llvm::MDNode* getTableTag(Name tableName) {
+    return getAccessTag("table:" + tableName.toString());
+  }
+
+  llvm::MDNode* getStructFieldScalarNode(HeapType ht, Index fieldIdx) {
+    std::string key =
+      "gc_struct:" + std::to_string(ht.getID()) + ":f" + std::to_string(fieldIdx);
+    if (auto it = scalarNodes.find(key); it != scalarNodes.end()) {
+      return it->second;
+    }
+    llvm::MDNode* parent = root;
+    if (auto super = ht.getDeclaredSuperType()) {
+      if (super->isStruct() && fieldIdx < super->getStruct().fields.size()) {
+        parent = getStructFieldScalarNode(*super, fieldIdx);
+      }
+    }
+    llvm::MDNode* node = mdb.createTBAAScalarTypeNode(key, parent);
+    scalarNodes[key] = node;
+    return node;
+  }
+
+  llvm::MDNode* getStructFieldTag(HeapType ht, Index fieldIdx) {
+    std::string key = "gc_struct_tag:" + std::to_string(ht.getID()) + ":f" +
+                      std::to_string(fieldIdx);
+    if (auto it = accessTags.find(key); it != accessTags.end()) {
+      return it->second;
+    }
+    llvm::MDNode* scalar = getStructFieldScalarNode(ht, fieldIdx);
+    llvm::MDNode* tag = mdb.createTBAAStructTagNode(scalar, scalar, 0);
+    accessTags[key] = tag;
+    return tag;
+  }
+
+  llvm::MDNode* getArrayScalarNode(HeapType ht) {
+    std::string key = "gc_array:" + std::to_string(ht.getID());
+    if (auto it = scalarNodes.find(key); it != scalarNodes.end()) {
+      return it->second;
+    }
+    llvm::MDNode* parent = root;
+    if (auto super = ht.getDeclaredSuperType()) {
+      if (super->isArray()) {
+        parent = getArrayScalarNode(*super);
+      }
+    }
+    llvm::MDNode* node = mdb.createTBAAScalarTypeNode(key, parent);
+    scalarNodes[key] = node;
+    return node;
+  }
+
+  llvm::MDNode* getArrayTag(HeapType ht) {
+    std::string key = "gc_array_tag:" + std::to_string(ht.getID());
+    if (auto it = accessTags.find(key); it != accessTags.end()) {
+      return it->second;
+    }
+    llvm::MDNode* scalar = getArrayScalarNode(ht);
+    llvm::MDNode* tag = mdb.createTBAAStructTagNode(scalar, scalar, 0);
+    accessTags[key] = tag;
+    return tag;
   }
 };
 
@@ -182,6 +412,22 @@ struct LLVMState {
     if (type == Type::f64) {
       return llvm::Type::getDoubleTy(ctx);
     }
+    if (type.isRef()) {
+      return llvm::PointerType::get(
+        ctx, refAddrSpaceForHeapType(type.getHeapType()));
+    }
+    if (type.isTuple()) {
+      std::vector<llvm::Type*> elems;
+      elems.reserve(type.size());
+      for (Type elem : type) {
+        llvm::Type* lt = toLLVMType(elem);
+        if (!lt) {
+          return nullptr;
+        }
+        elems.push_back(lt);
+      }
+      return llvm::StructType::get(ctx, elems);
+    }
     return nullptr;
   }
 
@@ -218,8 +464,47 @@ struct LLVMState {
       }
     }
     dl += "-p" + std::to_string(kGlobalAddrSpace) + ":32:32";
+    for (unsigned as = kRefAnyAS; as <= kRefWaitqueueAS; ++as) {
+      dl += "-p" + std::to_string(as) + ":64:64";
+    }
+    for (unsigned as = kRefAnyAS + kSharedRefOffset;
+         as <= kRefWaitqueueAS + kSharedRefOffset;
+         ++as) {
+      dl += "-p" + std::to_string(as) + ":64:64";
+    }
+    dl += "-ni:10:11:12:13:14:15:20:21:22:23:24:25";
     dl += "-i64:64-n32:64-S128";
     return dl;
+  }
+
+  llvm::Attribute noCaptureAttr() const {
+    return llvm::Attribute::getWithCaptureInfo(ctx, llvm::CaptureInfo::none());
+  }
+
+  void addPackedRangeAttr(llvm::Function* fn,
+                          Field::PackedType packedType,
+                          bool signed_) const {
+    if (packedType == Field::i8) {
+      llvm::AttrBuilder ab(ctx);
+      if (signed_) {
+        ab.addRangeAttr(llvm::ConstantRange(llvm::APInt(32, uint32_t(-128)),
+                                            llvm::APInt(32, 128)));
+      } else {
+        ab.addRangeAttr(
+          llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 256)));
+      }
+      fn->addRetAttrs(ab);
+    } else if (packedType == Field::i16) {
+      llvm::AttrBuilder ab(ctx);
+      if (signed_) {
+        ab.addRangeAttr(llvm::ConstantRange(llvm::APInt(32, uint32_t(-32768)),
+                                            llvm::APInt(32, 32768)));
+      } else {
+        ab.addRangeAttr(
+          llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 65536)));
+      }
+      fn->addRetAttrs(ab);
+    }
   }
 
   llvm::GlobalVariable* getOrCreateMemoryGlobal(unsigned memIdx) {
@@ -255,9 +540,16 @@ struct LLVMState {
     assert(ty);
     llvm::Constant* init = nullptr;
     auto linkage = llvm::GlobalValue::ExternalLinkage;
-    if (!g->mutable_ && !g->imported() && g->init && g->init->is<Const>()) {
-      init = makeLLVMConst(g->init->cast<Const>()->value);
-      linkage = llvm::GlobalValue::InternalLinkage;
+    if (!g->mutable_ && !g->imported() && g->init) {
+      if (g->init->is<Const>()) {
+        init = makeLLVMConst(g->init->cast<Const>()->value);
+        if (init) {
+          linkage = llvm::GlobalValue::InternalLinkage;
+        }
+      } else if (g->init->is<RefNull>() && ty->isPointerTy()) {
+        init = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ty));
+        linkage = llvm::GlobalValue::InternalLinkage;
+      }
     }
     auto* gv = new llvm::GlobalVariable(llvmMod,
                                         ty,
@@ -385,9 +677,6 @@ struct LLVMState {
                                       llvm::Function::ExternalLinkage,
                                       "__byn.check_mem." + std::to_string(memIdx),
                                       &llvmMod);
-    // Reads inaccessiblemem (memory size) and omits willreturn so traps are
-    // preserved and cannot be reordered past side effects, while never aliasing
-    // linear memory (ArgMem/Other) so GVN/forwarding still work across it!
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->setMemoryEffects(
@@ -446,7 +735,6 @@ struct LLVMState {
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addFnAttr(llvm::Attribute::WillReturn);
-    // Acts as a barrier for memory.size, bounds checks, and linear memory.
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::MemoryGrow;
@@ -477,7 +765,6 @@ struct LLVMState {
       fnTy, llvm::Function::ExternalLinkage, "__byn.memory_copy", &llvmMod);
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
-    // Omit willreturn in non-TNH mode because even size == 0 can trap OOB.
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::MemoryCopy;
@@ -598,8 +885,7 @@ struct LLVMState {
   }
 
   llvm::Function* getOrCreateCallFunc(Name target, bool isReturn) {
-    std::string key =
-      (isReturn ? "retcall:" : "call:") + target.toString();
+    std::string key = (isReturn ? "retcall:" : "call:") + target.toString();
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
@@ -617,6 +903,9 @@ struct LLVMState {
       llvm::Function::ExternalLinkage,
       (isReturn ? "__byn.retcall." : "__byn.call.") + target.toString(),
       &llvmMod);
+    if (!isReturn && sig.results.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
     applyCallEffects(fn,
                      targetFunc->effects ? targetFunc->effects.get() : nullptr,
                      /*canImplicitTrap=*/false,
@@ -645,7 +934,6 @@ struct LLVMState {
     for (Type p : sig.params) {
       paramTys.push_back(toLLVMType(p));
     }
-    // Last argument is the table index (evaluated after operands in Wasm).
     paramTys.push_back(toLLVMType(table->addressType));
     llvm::Type* retTy =
       isReturn ? llvm::Type::getVoidTy(ctx) : toLLVMType(sig.results);
@@ -655,6 +943,9 @@ struct LLVMState {
       llvm::Function::ExternalLinkage,
       isReturn ? "__byn.retcall_indirect" : "__byn.call_indirect",
       &llvmMod);
+    if (!isReturn && sig.results.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
     const EffectAnalyzer* eff = nullptr;
     if (auto it = wasmModule->indirectCallEffects.find(heapType);
         it != wasmModule->indirectCallEffects.end()) {
@@ -667,6 +958,1367 @@ struct LLVMState {
     info.name = tableName;
     info.heapType = heapType;
     info.resultType = sig.results;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateCallRefFunc(HeapType heapType,
+                                         bool isReturn,
+                                         bool targetNonNull) {
+    std::string key = (isReturn ? "retcall_ref:" : "call_ref:") +
+                      std::to_string(heapType.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Signature sig = heapType.getSignature();
+    std::vector<llvm::Type*> paramTys;
+    for (Type p : sig.params) {
+      paramTys.push_back(toLLVMType(p));
+    }
+    // Last argument is the function reference (evaluated after operands).
+    paramTys.push_back(toLLVMType(Type(heapType, Nullable)));
+    llvm::Type* retTy =
+      isReturn ? llvm::Type::getVoidTy(ctx) : toLLVMType(sig.results);
+    auto* fnTy = llvm::FunctionType::get(retTy, paramTys, false);
+    auto* fn = llvm::Function::Create(
+      fnTy,
+      llvm::Function::ExternalLinkage,
+      isReturn ? "__byn.retcall_ref" : "__byn.call_ref",
+      &llvmMod);
+    if (!isReturn && sig.results.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    const EffectAnalyzer* eff = nullptr;
+    if (auto it = wasmModule->indirectCallEffects.find(heapType);
+        it != wasmModule->indirectCallEffects.end()) {
+      eff = it->second.get();
+    }
+    // Baseline declaration assumes target could be null; non-null call sites
+    // may refine willreturn below.
+    (void)targetNonNull;
+    applyCallEffects(fn, eff, /*canImplicitTrap=*/true, isReturn);
+    OpaqueOpInfo info;
+    info.kind = isReturn ? OpaqueOpKind::ReturnCallRef : OpaqueOpKind::CallRef;
+    info.heapType = heapType;
+    info.resultType = sig.results;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateThrowFunc(Name tagName) {
+    std::string key = "throw:" + tagName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Tag* tag = wasmModule->getTag(tagName);
+    std::vector<llvm::Type*> paramTys;
+    for (Type p : tag->params()) {
+      paramTys.push_back(toLLVMType(p));
+    }
+    auto* fnTy =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), paramTys, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.throw", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoReturn);
+    // Intentionally omit NoUnwind since Wasm throw unwinds to callers.
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::Throw;
+    info.name = tagName;
+    info.resultType = Type::unreachable;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateThrowRefFunc(Type exnType) {
+    unsigned as = refAddrSpaceForHeapType(exnType.getHeapType());
+    std::string key = "throw_ref:" + std::to_string(as);
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx), {llvm::PointerType::get(ctx, as)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.throw_ref", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoReturn);
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ThrowRef;
+    info.resultType = Type::unreachable;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  // ---- Reference, Cast, i31, Custom Descriptor Opaque Ops ----
+
+  llvm::Function* getOrCreateRefFuncFunc(Name funcName, Type resultType) {
+    std::string key = "ref_func:" + funcName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(toLLVMType(resultType), false);
+    auto* fn = llvm::Function::Create(fnTy,
+                                      llvm::Function::ExternalLinkage,
+                                      "__byn.ref_func." + funcName.toString(),
+                                      &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::RefFunc;
+    info.name = funcName;
+    info.resultType = resultType;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateRefAsFunc(RefAsOp op,
+                                       Type srcType,
+                                       Type resultType) {
+    unsigned srcAS = refAddrSpaceForHeapType(srcType.getHeapType());
+    unsigned dstAS = refAddrSpaceForHeapType(resultType.getHeapType());
+    std::string key = "ref_as:" + std::to_string(static_cast<int>(op)) + ":" +
+                      std::to_string(srcAS) + ":" + std::to_string(dstAS) +
+                      ":" + std::to_string(resultType.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(resultType), {toLLVMType(srcType)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.ref_as", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    if (resultType.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    if (op != RefAsNonNull) {
+      // any.convert_extern and extern.convert_any never trap.
+      fn->addFnAttr(llvm::Attribute::WillReturn);
+      fn->addFnAttr(llvm::Attribute::Speculatable);
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::RefAs;
+    info.refAsOp = op;
+    info.resultType = resultType;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateRefI31Func(Shareability share) {
+    std::string key = "ref_i31:" + std::to_string(share == Shared ? 1 : 0);
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type resTy(HeapType(HeapType::i31).getBasic(share), NonNullable);
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(resTy), {llvm::Type::getInt32Ty(ctx)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.ref_i31", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::RefI31;
+    info.share = share;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateI31GetFunc(bool signed_, Shareability share) {
+    std::string key = "i31_get:" + std::to_string(signed_ ? 1 : 0) + ":" +
+                      std::to_string(share == Shared ? 1 : 0);
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type argTy(HeapType(HeapType::i31).getBasic(share), Nullable);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getInt32Ty(ctx), {toLLVMType(argTy)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy,
+      llvm::Function::ExternalLinkage,
+      signed_ ? "__byn.i31_get_s" : "__byn.i31_get_u",
+      &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    llvm::AttrBuilder ab(ctx);
+    if (signed_) {
+      ab.addRangeAttr(llvm::ConstantRange(llvm::APInt(32, uint32_t(-(1 << 30))),
+                                          llvm::APInt(32, 1 << 30)));
+    } else {
+      ab.addRangeAttr(
+        llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 1u << 31)));
+    }
+    fn->addRetAttrs(ab);
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::I31Get;
+    info.signed_ = signed_;
+    info.share = share;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateRefTestFunc(Type castType) {
+    std::string key = "ref_test:" + std::to_string(castType.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getInt32Ty(ctx), {toLLVMType(castType)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.ref_test", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    llvm::AttrBuilder ab(ctx);
+    ab.addRangeAttr(llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 2)));
+    fn->addRetAttrs(ab);
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::RefTest;
+    info.targetType = castType;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateRefTestDescEqFunc(Type castType, Type descType) {
+    std::string key = "ref_test_desc_eq:" + std::to_string(castType.getID()) +
+                      ":" + std::to_string(descType.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getInt32Ty(ctx),
+      {toLLVMType(castType), toLLVMType(descType)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.ref_test_desc_eq", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->addParamAttr(1, noCaptureAttr());
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    llvm::AttrBuilder ab(ctx);
+    ab.addRangeAttr(llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 2)));
+    fn->addRetAttrs(ab);
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::RefTestDescEq;
+    info.targetType = castType;
+    info.heapType = descType.getHeapType();
+    info.hasDesc = true;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateRefCastFunc(Type castType,
+                                         std::optional<Type> descType) {
+    std::string key = "ref_cast:" + std::to_string(castType.getID()) + ":" +
+                      (descType ? std::to_string(descType->getID()) : "none");
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    std::vector<llvm::Type*> params = {toLLVMType(castType)};
+    if (descType) {
+      params.push_back(toLLVMType(*descType));
+    }
+    auto* fnTy =
+      llvm::FunctionType::get(toLLVMType(castType), params, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.ref_cast", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    if (descType) {
+      fn->addParamAttr(1, noCaptureAttr());
+    }
+    if (castType.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::RefCast;
+    info.targetType = castType;
+    info.resultType = castType;
+    if (descType) {
+      info.hasDesc = true;
+      info.heapType = descType->getHeapType();
+    }
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateRefGetDescFunc(HeapType describedHT,
+                                            Type resultType) {
+    std::string key = "ref_get_desc:" + std::to_string(describedHT.getID()) +
+                      ":" + std::to_string(resultType.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(resultType), {toLLVMType(Type(describedHT, Nullable))}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.ref_get_desc", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::RefGetDesc;
+    info.heapType = describedHT;
+    info.resultType = resultType;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  // ---- GC Struct Opaque Ops ----
+
+  llvm::Function* getOrCreateStructNewFunc(HeapType ht,
+                                           bool isWithDefault,
+                                           bool hasDesc) {
+    std::string key = "struct_new:" + std::to_string(ht.getID()) + ":" +
+                      (isWithDefault ? "d" : "v") + ":" +
+                      (hasDesc ? "desc" : "nodesc");
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    std::vector<llvm::Type*> params;
+    if (!isWithDefault) {
+      for (const auto& f : ht.getStruct().fields) {
+        params.push_back(toLLVMType(f.type));
+      }
+    }
+    if (hasDesc) {
+      auto descHT = ht.getDescriptorType();
+      assert(descHT);
+      params.push_back(toLLVMType(Type(*descHT, Nullable)));
+    }
+    Type resTy(ht, NonNullable, Exact);
+    auto* fnTy = llvm::FunctionType::get(toLLVMType(resTy), params, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.struct_new", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    if (!ht.isShared()) {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+    }
+    if (!hasDesc) {
+      fn->addFnAttr(llvm::Attribute::WillReturn);
+    }
+    fn->addRetAttr(llvm::Attribute::NoAlias);
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    // CRITICAL: inaccessiblemem: readwrite prevents CSE of distinct allocations!
+    fn->setMemoryEffects(
+      llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StructNew;
+    info.heapType = ht;
+    info.isWithDefault = isWithDefault;
+    info.hasDesc = hasDesc;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateStructGetFunc(HeapType ht,
+                                           Index fieldIdx,
+                                           bool signed_,
+                                           MemoryOrder order) {
+    std::string key = "struct_get:" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(fieldIdx) + ":" +
+                      std::to_string(signed_ ? 1 : 0) + ":" +
+                      std::to_string(static_cast<int>(order));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    const Field& field = ht.getStruct().fields[fieldIdx];
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(field.type), {toLLVMType(Type(ht, Nullable))}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.struct_get", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addParamAttr(0, noCaptureAttr());
+    if (field.type.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    addPackedRangeAttr(fn, field.packedType, signed_);
+
+    bool isAtomicOrShared = order != MemoryOrder::Unordered || ht.isShared();
+    if (isAtomicOrShared) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      if (field.mutable_ == Immutable) {
+        fn->setMemoryEffects(llvm::MemoryEffects::none());
+      } else {
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+      }
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StructGet;
+    info.heapType = ht;
+    info.fieldIdx = fieldIdx;
+    info.signed_ = signed_;
+    info.order = order;
+    info.resultType = field.type;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateStructSetFunc(HeapType ht,
+                                           Index fieldIdx,
+                                           MemoryOrder order) {
+    std::string key = "struct_set:" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(fieldIdx) + ":" +
+                      std::to_string(static_cast<int>(order));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    const Field& field = ht.getStruct().fields[fieldIdx];
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx),
+      {toLLVMType(Type(ht, Nullable)), toLLVMType(field.type)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.struct_set", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addParamAttr(0, noCaptureAttr());
+    bool isAtomicOrShared = order != MemoryOrder::Unordered || ht.isShared();
+    if (isAtomicOrShared) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->addParamAttr(0, llvm::Attribute::WriteOnly);
+      if (field.type.isRef()) {
+        fn->addParamAttr(1, llvm::Attribute::ReadNone);
+      }
+      fn->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Mod));
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StructSet;
+    info.heapType = ht;
+    info.fieldIdx = fieldIdx;
+    info.order = order;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  // ---- GC Array Opaque Ops ----
+
+  llvm::Function* getOrCreateArrayNewFunc(HeapType ht, bool isWithDefault) {
+    std::string key = "array_new:" + std::to_string(ht.getID()) + ":" +
+                      (isWithDefault ? "d" : "v");
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    std::vector<llvm::Type*> params;
+    if (!isWithDefault) {
+      params.push_back(toLLVMType(ht.getArray().element.type));
+    }
+    params.push_back(llvm::Type::getInt32Ty(ctx));
+    Type resTy(ht, NonNullable, Exact);
+    auto* fnTy = llvm::FunctionType::get(toLLVMType(resTy), params, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.array_new", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    if (!ht.isShared()) {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+    }
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addRetAttr(llvm::Attribute::NoAlias);
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    fn->setMemoryEffects(
+      llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ArrayNew;
+    info.heapType = ht;
+    info.isWithDefault = isWithDefault;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateArrayNewSegFunc(OpaqueOpKind kind,
+                                             HeapType ht,
+                                             Name segName) {
+    std::string key =
+      (kind == OpaqueOpKind::ArrayNewData ? "array_new_data:" : "array_new_elem:") +
+      std::to_string(ht.getID()) + ":" + segName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type resTy(ht, NonNullable, Exact);
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* fnTy =
+      llvm::FunctionType::get(toLLVMType(resTy), {i32Ty, i32Ty}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy,
+      llvm::Function::ExternalLinkage,
+      kind == OpaqueOpKind::ArrayNewData ? "__byn.array_new_data"
+                                         : "__byn.array_new_elem",
+      &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    if (!ht.isShared()) {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+    }
+    fn->addRetAttr(llvm::Attribute::NoAlias);
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    fn->setMemoryEffects(
+      llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+    OpaqueOpInfo info;
+    info.kind = kind;
+    info.heapType = ht;
+    info.name = segName;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateArrayNewFixedFunc(HeapType ht, Index count) {
+    std::string key = "array_new_fixed:" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(count);
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    llvm::Type* elemTy = toLLVMType(ht.getArray().element.type);
+    std::vector<llvm::Type*> params(count, elemTy);
+    Type resTy(ht, NonNullable, Exact);
+    auto* fnTy = llvm::FunctionType::get(toLLVMType(resTy), params, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.array_new_fixed", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    if (!ht.isShared()) {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+    }
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addRetAttr(llvm::Attribute::NoAlias);
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    fn->setMemoryEffects(
+      llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ArrayNewFixed;
+    info.heapType = ht;
+    info.fieldIdx = count;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateArrayGetFunc(HeapType ht,
+                                          bool signed_,
+                                          MemoryOrder order) {
+    std::string key = "array_get:" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(signed_ ? 1 : 0) + ":" +
+                      std::to_string(static_cast<int>(order));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    const Field& elem = ht.getArray().element;
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(elem.type),
+      {toLLVMType(Type(ht, Nullable)), llvm::Type::getInt32Ty(ctx)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.array_get", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addParamAttr(0, noCaptureAttr());
+    if (elem.type.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    addPackedRangeAttr(fn, elem.packedType, signed_);
+    bool isAtomicOrShared = order != MemoryOrder::Unordered || ht.isShared();
+    if (isAtomicOrShared) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      if (elem.mutable_ == Immutable) {
+        fn->setMemoryEffects(llvm::MemoryEffects::none());
+      } else {
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+      }
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ArrayGet;
+    info.heapType = ht;
+    info.signed_ = signed_;
+    info.order = order;
+    info.resultType = elem.type;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateArraySetFunc(HeapType ht, MemoryOrder order) {
+    std::string key = "array_set:" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(static_cast<int>(order));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    const Field& elem = ht.getArray().element;
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx),
+      {toLLVMType(Type(ht, Nullable)),
+       llvm::Type::getInt32Ty(ctx),
+       toLLVMType(elem.type)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.array_set", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addParamAttr(0, noCaptureAttr());
+    bool isAtomicOrShared = order != MemoryOrder::Unordered || ht.isShared();
+    if (isAtomicOrShared) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->addParamAttr(0, llvm::Attribute::WriteOnly);
+      if (elem.type.isRef()) {
+        fn->addParamAttr(2, llvm::Attribute::ReadNone);
+      }
+      fn->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Mod));
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ArraySet;
+    info.heapType = ht;
+    info.order = order;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateArrayLoadFunc(HeapType ht,
+                                           uint8_t bytes,
+                                           bool signed_,
+                                           Address offset,
+                                           Address align,
+                                           Type resultType) {
+    std::string key = "array_load:" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(bytes) + ":" +
+                      std::to_string(signed_ ? 1 : 0) + ":" +
+                      std::to_string(offset.addr) + ":" +
+                      std::to_string(align.addr) + ":" +
+                      std::to_string(resultType.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(resultType),
+      {toLLVMType(Type(ht, Nullable)), llvm::Type::getInt32Ty(ctx)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.array_load", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addParamAttr(0, noCaptureAttr());
+    if (ht.isShared()) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      if (ht.getArray().element.mutable_ == Immutable) {
+        fn->setMemoryEffects(llvm::MemoryEffects::none());
+      } else {
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+      }
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ArrayLoad;
+    info.heapType = ht;
+    info.bytes = bytes;
+    info.signed_ = signed_;
+    info.offset = offset;
+    info.align = align;
+    info.resultType = resultType;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateArrayStoreFunc(HeapType ht,
+                                            uint8_t bytes,
+                                            Address offset,
+                                            Address align,
+                                            Type valueType) {
+    std::string key = "array_store:" + std::to_string(ht.getID()) + ":" +
+                      std::to_string(bytes) + ":" +
+                      std::to_string(offset.addr) + ":" +
+                      std::to_string(align.addr) + ":" +
+                      std::to_string(valueType.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx),
+      {toLLVMType(Type(ht, Nullable)),
+       llvm::Type::getInt32Ty(ctx),
+       toLLVMType(valueType)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.array_store", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addParamAttr(0, noCaptureAttr());
+    if (ht.isShared()) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->addParamAttr(0, llvm::Attribute::WriteOnly);
+      fn->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Mod));
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ArrayStore;
+    info.heapType = ht;
+    info.bytes = bytes;
+    info.offset = offset;
+    info.align = align;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateArrayLenFunc(Shareability share) {
+    std::string key = "array_len:" + std::to_string(share == Shared ? 1 : 0);
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type argTy(HeapType(HeapType::array).getBasic(share), Nullable);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getInt32Ty(ctx), {toLLVMType(argTy)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.array_len", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ArrayLen;
+    info.share = share;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateArrayCopyFunc(HeapType destHT, HeapType srcHT) {
+    std::string key = "array_copy:" + std::to_string(destHT.getID()) + ":" +
+                      std::to_string(srcHT.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx),
+      {toLLVMType(Type(destHT, Nullable)),
+       i32Ty,
+       toLLVMType(Type(srcHT, Nullable)),
+       i32Ty,
+       i32Ty},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.array_copy", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->addParamAttr(2, noCaptureAttr());
+    if (destHT.isShared() || srcHT.isShared()) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->addParamAttr(0, llvm::Attribute::WriteOnly);
+      fn->addParamAttr(2, llvm::Attribute::ReadOnly);
+      fn->setMemoryEffects(
+        llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef));
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ArrayCopy;
+    info.heapType = destHT;
+    info.secondaryHeapType = srcHT;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateArrayFillFunc(HeapType ht) {
+    std::string key = "array_fill:" + std::to_string(ht.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    const Field& elem = ht.getArray().element;
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx),
+      {toLLVMType(Type(ht, Nullable)), i32Ty, toLLVMType(elem.type), i32Ty},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.array_fill", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addParamAttr(0, noCaptureAttr());
+    if (ht.isShared()) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->addParamAttr(0, llvm::Attribute::WriteOnly);
+      if (elem.type.isRef()) {
+        fn->addParamAttr(2, llvm::Attribute::ReadNone);
+      }
+      fn->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Mod));
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ArrayFill;
+    info.heapType = ht;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateArrayInitSegFunc(OpaqueOpKind kind,
+                                              HeapType ht,
+                                              Name segName) {
+    std::string key =
+      (kind == OpaqueOpKind::ArrayInitData ? "array_init_data:"
+                                           : "array_init_elem:") +
+      std::to_string(ht.getID()) + ":" + segName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx),
+      {toLLVMType(Type(ht, Nullable)), i32Ty, i32Ty, i32Ty},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy,
+      llvm::Function::ExternalLinkage,
+      kind == OpaqueOpKind::ArrayInitData ? "__byn.array_init_data"
+                                          : "__byn.array_init_elem",
+      &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addParamAttr(0, noCaptureAttr());
+    if (ht.isShared()) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->addParamAttr(0, llvm::Attribute::WriteOnly);
+      llvm::MemoryEffects me =
+        llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Mod);
+      me |= llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Ref);
+      fn->setMemoryEffects(me);
+    }
+    OpaqueOpInfo info;
+    info.kind = kind;
+    info.heapType = ht;
+    info.name = segName;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  // ---- Table Opaque Ops ----
+
+  llvm::Function* getOrCreateTableGetFunc(Name tableName) {
+    std::string key = "table_get:" + tableName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Table* tbl = wasmModule->getTable(tableName);
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(tbl->type), {toLLVMType(tbl->addressType)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.table_get", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    if (tbl->type.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    fn->setMemoryEffects(
+      llvm::MemoryEffects(llvm::MemoryEffects::Location::Other,
+                          llvm::ModRefInfo::Ref));
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::TableGet;
+    info.name = tableName;
+    info.resultType = tbl->type;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateTableSetFunc(Name tableName) {
+    std::string key = "table_set:" + tableName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Table* tbl = wasmModule->getTable(tableName);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx),
+      {toLLVMType(tbl->addressType), toLLVMType(tbl->type)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.table_set", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    if (tbl->type.isRef()) {
+      fn->addParamAttr(1, llvm::Attribute::ReadNone);
+    }
+    fn->setMemoryEffects(
+      llvm::MemoryEffects(llvm::MemoryEffects::Location::Other,
+                          llvm::ModRefInfo::Mod));
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::TableSet;
+    info.name = tableName;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateTableSizeFunc(Name tableName) {
+    std::string key = "table_size:" + tableName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Table* tbl = wasmModule->getTable(tableName);
+    auto* fnTy = llvm::FunctionType::get(toLLVMType(tbl->addressType), false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.table_size", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->setMemoryEffects(
+      llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Ref));
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::TableSize;
+    info.name = tableName;
+    info.resultType = tbl->addressType;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateTableGrowFunc(Name tableName) {
+    std::string key = "table_grow:" + tableName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Table* tbl = wasmModule->getTable(tableName);
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(tbl->addressType),
+      {toLLVMType(tbl->type), toLLVMType(tbl->addressType)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.table_grow", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::TableGrow;
+    info.name = tableName;
+    info.resultType = tbl->addressType;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateTableFillFunc(Name tableName) {
+    std::string key = "table_fill:" + tableName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Table* tbl = wasmModule->getTable(tableName);
+    llvm::Type* idxTy = toLLVMType(tbl->addressType);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx), {idxTy, toLLVMType(tbl->type), idxTy}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.table_fill", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    if (tbl->type.isRef()) {
+      fn->addParamAttr(1, llvm::Attribute::ReadNone);
+    }
+    fn->setMemoryEffects(
+      llvm::MemoryEffects(llvm::MemoryEffects::Location::Other,
+                          llvm::ModRefInfo::Mod));
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::TableFill;
+    info.name = tableName;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateTableCopyFunc(Name destTable, Name srcTable) {
+    std::string key =
+      "table_copy:" + destTable.toString() + ":" + srcTable.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Table* dt = wasmModule->getTable(destTable);
+    Table* st = wasmModule->getTable(srcTable);
+    llvm::Type* nTy =
+      (dt->is64() && st->is64()) ? llvm::Type::getInt64Ty(ctx)
+                                 : llvm::Type::getInt32Ty(ctx);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx),
+      {toLLVMType(dt->addressType), toLLVMType(st->addressType), nTy},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.table_copy", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->setMemoryEffects(
+      llvm::MemoryEffects(llvm::MemoryEffects::Location::Other,
+                          llvm::ModRefInfo::ModRef));
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::TableCopy;
+    info.name = destTable;
+    info.secondaryName = srcTable;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateTableInitFunc(Name tableName, Name segName) {
+    std::string key =
+      "table_init:" + tableName.toString() + ":" + segName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Table* tbl = wasmModule->getTable(tableName);
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getVoidTy(ctx),
+      {toLLVMType(tbl->addressType), i32Ty, i32Ty},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.table_init", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    llvm::MemoryEffects me(llvm::MemoryEffects::Location::Other,
+                           llvm::ModRefInfo::Mod);
+    me |= llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Ref);
+    fn->setMemoryEffects(me);
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::TableInit;
+    info.name = tableName;
+    info.secondaryName = segName;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateElemDropFunc(Name segName) {
+    std::string key = "elem_drop:" + segName.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.elem_drop", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->setMemoryEffects(
+      llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::ElemDrop;
+    info.name = segName;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  // ---- String Opaque Ops ----
+
+  llvm::Function* getOrCreateStringConstFunc(Name str) {
+    std::string key = "string_const:" + str.toString();
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type resTy(HeapType::string, NonNullable);
+    auto* fnTy = llvm::FunctionType::get(toLLVMType(resTy), false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.string_const", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StringConst;
+    info.name = str;
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateStringNewFunc(StringNewOp op,
+                                           std::optional<HeapType> arrayHT) {
+    std::string key = "string_new:" + std::to_string(static_cast<int>(op)) +
+                      ":" + (arrayHT ? std::to_string(arrayHT->getID()) : "cp");
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type resTy(HeapType::string, NonNullable);
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    std::vector<llvm::Type*> params;
+    if (op == StringNewFromCodePoint) {
+      params = {i32Ty};
+    } else {
+      params = {toLLVMType(Type(*arrayHT, Nullable)), i32Ty, i32Ty};
+    }
+    auto* fnTy = llvm::FunctionType::get(toLLVMType(resTy), params, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.string_new", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    if (op == StringNewFromCodePoint) {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->setMemoryEffects(llvm::MemoryEffects::none());
+    } else {
+      fn->addParamAttr(0, noCaptureAttr());
+      if (arrayHT->isShared()) {
+        fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+      } else {
+        fn->addFnAttr(llvm::Attribute::NoSync);
+        fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        fn->setMemoryEffects(
+          llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+      }
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StringNew;
+    info.stringNewOp = op;
+    if (arrayHT) {
+      info.heapType = *arrayHT;
+    }
+    info.resultType = resTy;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateStringMeasureFunc(StringMeasureOp op) {
+    std::string key = "string_measure:" + std::to_string(static_cast<int>(op));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getInt32Ty(ctx),
+      {toLLVMType(Type(HeapType::string, Nullable))},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.string_measure", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StringMeasure;
+    info.stringMeasureOp = op;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateStringEncodeFunc(StringEncodeOp op,
+                                              HeapType arrayHT) {
+    std::string key = "string_encode:" + std::to_string(static_cast<int>(op)) +
+                      ":" + std::to_string(arrayHT.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getInt32Ty(ctx),
+      {toLLVMType(Type(HeapType::string, Nullable)),
+       toLLVMType(Type(arrayHT, Nullable)),
+       llvm::Type::getInt32Ty(ctx)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.string_encode", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->addParamAttr(1, noCaptureAttr());
+    if (arrayHT.isShared()) {
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    } else {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+      fn->addParamAttr(1, llvm::Attribute::WriteOnly);
+      fn->setMemoryEffects(
+        llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Mod));
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StringEncode;
+    info.stringEncodeOp = op;
+    info.heapType = arrayHT;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateStringConcatFunc() {
+    std::string key = "string_concat";
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type strNull(HeapType::string, Nullable);
+    Type strNonNull(HeapType::string, NonNullable);
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(strNonNull), {toLLVMType(strNull), toLLVMType(strNull)}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.string_concat", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->addParamAttr(1, noCaptureAttr());
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StringConcat;
+    info.resultType = strNonNull;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateStringEqFunc(StringEqOp op) {
+    std::string key = "string_eq:" + std::to_string(static_cast<int>(op));
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type strNull(HeapType::string, Nullable);
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getInt32Ty(ctx),
+      {toLLVMType(strNull), toLLVMType(strNull)},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.string_eq", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->addParamAttr(1, noCaptureAttr());
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    if (op == StringEqEqual) {
+      fn->addFnAttr(llvm::Attribute::WillReturn);
+      fn->addFnAttr(llvm::Attribute::Speculatable);
+      llvm::AttrBuilder ab(ctx);
+      ab.addRangeAttr(
+        llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 2)));
+      fn->addRetAttrs(ab);
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StringEq;
+    info.stringEqOp = op;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateStringTestFunc() {
+    std::string key = "string_test";
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* fnTy = llvm::FunctionType::get(
+      llvm::Type::getInt32Ty(ctx),
+      {toLLVMType(Type(HeapType::ext, Nullable))},
+      false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.string_test", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    fn->addFnAttr(llvm::Attribute::Speculatable);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    llvm::AttrBuilder ab(ctx);
+    ab.addRangeAttr(llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 2)));
+    fn->addRetAttrs(ab);
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StringTest;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateStringWTF16GetFunc() {
+    std::string key = "string_wtf16_get";
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    auto* fnTy = llvm::FunctionType::get(
+      i32Ty, {toLLVMType(Type(HeapType::string, Nullable)), i32Ty}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.string_wtf16_get", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    llvm::AttrBuilder ab(ctx);
+    ab.addRangeAttr(
+      llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 65536)));
+    fn->addRetAttrs(ab);
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StringWTF16Get;
+    info.resultType = Type::i32;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateStringSliceWTFFunc() {
+    std::string key = "string_slice_wtf";
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    auto* i32Ty = llvm::Type::getInt32Ty(ctx);
+    Type strNull(HeapType::string, Nullable);
+    Type strNonNull(HeapType::string, NonNullable);
+    auto* fnTy = llvm::FunctionType::get(
+      toLLVMType(strNonNull), {toLLVMType(strNull), i32Ty, i32Ty}, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.string_slice_wtf", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addParamAttr(0, noCaptureAttr());
+    fn->addRetAttr(llvm::Attribute::NonNull);
+    fn->setMemoryEffects(llvm::MemoryEffects::none());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::StringSliceWTF;
+    info.resultType = strNonNull;
     namedOpaqueFuncs[key] = fn;
     opaqueOps[fn] = info;
     return fn;

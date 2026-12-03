@@ -41,6 +41,7 @@
 #include "llvm/IR/Operator.h"
 
 #include "cfg/Relooper.h"
+#include "ir/lubs.h"
 #include "ir/type-updating.h"
 #include "ir/utils.h"
 #include "wasm-builder.h"
@@ -48,6 +49,8 @@
 namespace wasm::LLVMBridge {
 
 namespace {
+
+constexpr Index kNoLocal = Index(-1);
 
 bool isSupportedScalarType(const llvm::Type* ty) {
   if (ty->isVoidTy() || ty->isFloatTy() || ty->isDoubleTy()) {
@@ -103,21 +106,51 @@ bool isSupportedOverflowStruct(const llvm::Type* ty) {
          e1->getBitWidth() == 1;
 }
 
+bool isOverflowIntrinsicID(llvm::Intrinsic::ID id) {
+  switch (id) {
+    case llvm::Intrinsic::uadd_with_overflow:
+    case llvm::Intrinsic::sadd_with_overflow:
+    case llvm::Intrinsic::usub_with_overflow:
+    case llvm::Intrinsic::ssub_with_overflow:
+    case llvm::Intrinsic::umul_with_overflow:
+    case llvm::Intrinsic::smul_with_overflow:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool isOverflowIntrinsicCall(const llvm::Value* v) {
+  auto* call = llvm::dyn_cast<llvm::CallInst>(v);
+  if (!call) {
+    return false;
+  }
+  auto* callee = call->getCalledFunction();
+  return callee && isOverflowIntrinsicID(callee->getIntrinsicID());
+}
+
 struct Lifter {
   LLVMState& state;
   Builder builder;
   const llvm::DataLayout& dl;
   std::vector<Type> newVars;
   Index numParams;
+  Index synthLabelId = 0;
 
   // Reachable blocks in RPO order.
   std::vector<const llvm::BasicBlock*> rpoBlocks;
   std::unordered_map<const llvm::BasicBlock*, CFG::Block*> cfgBlocks;
 
-  // Mapping from LLVM SSA value -> Wasm local index.
+  // Mapping from LLVM single SSA value -> Wasm local index.
   std::unordered_map<const llvm::Value*, Index> valueLocals;
-  // Mapping from {iN, i1} overflow struct instruction -> (valLocal, flagLocal).
-  std::unordered_map<const llvm::Value*, std::pair<Index, Index>> structLocals;
+  // Mapping from LLVM StructType SSA value (overflow intrinsics and Wasm
+  // tuples) -> scalarized element local indices (kNoLocal for poison/undef).
+  std::unordered_map<const llvm::Value*, std::vector<Index>> tupleElemLocals;
+
+  // Recovered Binaryen types for non-integral reference pointers and structs.
+  std::unordered_map<const llvm::Value*, Type> recoveredTypes;
+  std::unordered_map<const llvm::Value*, std::vector<Type>> recoveredStructTypes;
+
   // Single-use intra-block instructions that are inlined directly into their
   // sole user instead of being spilled to a local.
   std::unordered_set<const llvm::Instruction*> inlinedInsts;
@@ -130,10 +163,39 @@ struct Lifter {
       dl(state.llvmMod.getDataLayout()),
       numParams(state.wasmFunc->getNumParams()) {}
 
+  Type sanitizeLocalType(Type ty) const {
+    auto feats = state.wasmModule->features;
+    if (ty.isTuple()) {
+      std::vector<Type> elems;
+      elems.reserve(ty.size());
+      for (Type e : ty) {
+        elems.push_back(sanitizeLocalType(e));
+      }
+      return Type(elems);
+    }
+    if (ty.isRef()) {
+      if (!feats.hasGC()) {
+        return Type(ty.getHeapType().asWrittenGivenFeatures(feats), Nullable);
+      }
+      if (!feats.hasCustomDescriptors()) {
+        return ty.with(Inexact);
+      }
+    }
+    return ty;
+  }
+
   Index allocLocal(Type ty) {
+    ty = sanitizeLocalType(ty);
     Index idx = numParams + static_cast<Index>(newVars.size());
     newVars.push_back(ty);
     return idx;
+  }
+
+  Type getLocalType(Index idx) const {
+    if (idx < numParams) {
+      return state.wasmFunc->getLocalType(idx);
+    }
+    return newVars[idx - numParams];
   }
 
   bool isSupportedLinearMemPtr(const llvm::Type* ty) const {
@@ -145,8 +207,33 @@ struct Lifter {
     return isLinearMemAddrSpace(as) && linearMemIndex(as) < state.memories.size();
   }
 
+  bool isSupportedRefPtr(const llvm::Type* ty) const {
+    auto* ptrTy = llvm::dyn_cast<llvm::PointerType>(ty);
+    return ptrTy && isRefAddrSpace(ptrTy->getAddressSpace());
+  }
+
+  bool isSupportedSingleValueType(const llvm::Type* ty) const {
+    return !ty->isVoidTy() &&
+           (isSupportedScalarType(ty) || isSupportedLinearMemPtr(ty) ||
+            isSupportedRefPtr(ty));
+  }
+
+  bool isSupportedTupleStruct(const llvm::Type* ty) const {
+    auto* st = llvm::dyn_cast<llvm::StructType>(ty);
+    if (!st || st->getNumElements() == 0) {
+      return false;
+    }
+    for (unsigned i = 0; i < st->getNumElements(); ++i) {
+      if (!isSupportedSingleValueType(st->getElementType(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool isSupportedValueType(const llvm::Type* ty) const {
-    return isSupportedScalarType(ty) || isSupportedLinearMemPtr(ty);
+    return ty->isVoidTy() || isSupportedSingleValueType(ty) ||
+           isSupportedTupleStruct(ty);
   }
 
   Type llvmValToWasmType(const llvm::Type* ty) const {
@@ -169,7 +256,59 @@ struct Lifter {
                                                           : Type::i32;
       }
     }
-    WASM_UNREACHABLE("unsupported LLVM type");
+    WASM_UNREACHABLE("unsupported LLVM scalar/mem type");
+  }
+
+  Type getRecoveredType(const llvm::Value* v) const {
+    auto* ty = v->getType();
+    if (!isSupportedRefPtr(ty)) {
+      return llvmValToWasmType(ty);
+    }
+    if (auto* cpn = llvm::dyn_cast<llvm::ConstantPointerNull>(v)) {
+      return Type(bottomHeapTypeForRefAddrSpace(cpn->getType()->getAddressSpace()),
+                  Nullable);
+    }
+    if (llvm::isa<llvm::UndefValue>(v)) {
+      return Type::unreachable;
+    }
+    if (auto it = recoveredTypes.find(v); it != recoveredTypes.end()) {
+      return it->second;
+    }
+    return Type::unreachable;
+  }
+
+  Type getRecoveredTupleElemType(const llvm::Value* agg, unsigned idx) const {
+    auto* st = llvm::cast<llvm::StructType>(agg->getType());
+    auto* elemTy = st->getElementType(idx);
+    if (!isSupportedRefPtr(elemTy)) {
+      return llvmValToWasmType(elemTy);
+    }
+    if (llvm::isa<llvm::ConstantAggregateZero>(agg)) {
+      return Type(
+        bottomHeapTypeForRefAddrSpace(elemTy->getPointerAddressSpace()),
+        Nullable);
+    }
+    if (auto* cs = llvm::dyn_cast<llvm::ConstantStruct>(agg)) {
+      return getRecoveredType(cs->getOperand(idx));
+    }
+    if (llvm::isa<llvm::UndefValue>(agg)) {
+      return Type::unreachable;
+    }
+    if (auto it = recoveredStructTypes.find(agg);
+        it != recoveredStructTypes.end() && idx < it->second.size()) {
+      return it->second[idx];
+    }
+    return Type::unreachable;
+  }
+
+  Type getEffectiveWasmType(const llvm::Value* v) const {
+    Type t = getRecoveredType(v);
+    if (t == Type::unreachable && isSupportedRefPtr(v->getType())) {
+      return Type(
+        bottomHeapTypeForRefAddrSpace(v->getType()->getPointerAddressSpace()),
+        Nullable);
+    }
+    return t;
   }
 
   unsigned llvmIntOrPtrWidth(const llvm::Type* ty) const {
@@ -273,15 +412,29 @@ struct Lifter {
     if (llvm::isa<llvm::ConstantInt>(v) || llvm::isa<llvm::ConstantFP>(v) ||
         llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::Argument>(v) ||
         llvm::isa<llvm::Instruction>(v)) {
-      return isSupportedValueType(v->getType()) ||
-             isSupportedOverflowStruct(v->getType());
+      return isSupportedValueType(v->getType());
     }
     if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(v)) {
       return state.memGlobalToIdx.contains(gv) ||
              state.globalVarToName.contains(gv);
     }
     if (auto* cpn = llvm::dyn_cast<llvm::ConstantPointerNull>(v)) {
-      return isSupportedLinearMemPtr(cpn->getType());
+      return isSupportedLinearMemPtr(cpn->getType()) ||
+             isSupportedRefPtr(cpn->getType());
+    }
+    if (auto* caz = llvm::dyn_cast<llvm::ConstantAggregateZero>(v)) {
+      return isSupportedTupleStruct(caz->getType());
+    }
+    if (auto* cs = llvm::dyn_cast<llvm::ConstantStruct>(v)) {
+      if (!isSupportedTupleStruct(cs->getType())) {
+        return false;
+      }
+      for (const auto& op : cs->operands()) {
+        if (!isValueSupported(op.get())) {
+          return false;
+        }
+      }
+      return true;
     }
     if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
       if (ce->getOpcode() == llvm::Instruction::GetElementPtr) {
@@ -295,10 +448,22 @@ struct Lifter {
         }
         return true;
       }
-      if (ce->getOpcode() == llvm::Instruction::BitCast ||
-          ce->getOpcode() == llvm::Instruction::PtrToInt ||
+      if (ce->getOpcode() == llvm::Instruction::BitCast) {
+        auto* srcTy = ce->getOperand(0)->getType();
+        auto* dstTy = ce->getType();
+        if (isSupportedRefPtr(srcTy) || isSupportedRefPtr(dstTy)) {
+          return srcTy == dstTy && isValueSupported(ce->getOperand(0));
+        }
+        return isSupportedSingleValueType(dstTy) &&
+               isValueSupported(ce->getOperand(0));
+      }
+      if (ce->getOpcode() == llvm::Instruction::PtrToInt ||
           ce->getOpcode() == llvm::Instruction::IntToPtr) {
-        return isSupportedValueType(ce->getType()) &&
+        if (isSupportedRefPtr(ce->getOperand(0)->getType()) ||
+            isSupportedRefPtr(ce->getType())) {
+          return false;
+        }
+        return isSupportedSingleValueType(ce->getType()) &&
                isValueSupported(ce->getOperand(0));
       }
     }
@@ -320,13 +485,7 @@ struct Lifter {
     for (const auto* bb : rpoBlocks) {
       for (const auto& inst : *bb) {
         if (!isSupportedValueType(inst.getType())) {
-          if (auto* call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-            if (!isSupportedOverflowStruct(call->getType())) {
-              return false;
-            }
-          } else {
-            return false;
-          }
+          return false;
         }
 
         switch (inst.getOpcode()) {
@@ -361,13 +520,32 @@ struct Lifter {
           case llvm::Instruction::SIToFP:
           case llvm::Instruction::FPTrunc:
           case llvm::Instruction::FPExt:
-          case llvm::Instruction::BitCast:
-          case llvm::Instruction::ICmp:
           case llvm::Instruction::FCmp:
           case llvm::Instruction::PHI:
           case llvm::Instruction::Select:
           case llvm::Instruction::Freeze:
             break;
+          case llvm::Instruction::BitCast: {
+            auto* srcTy = inst.getOperand(0)->getType();
+            auto* dstTy = inst.getType();
+            if (isSupportedRefPtr(srcTy) || isSupportedRefPtr(dstTy)) {
+              if (srcTy != dstTy) {
+                return false;
+              }
+            }
+            break;
+          }
+          case llvm::Instruction::ICmp: {
+            auto* icmp = llvm::cast<llvm::ICmpInst>(&inst);
+            if (isSupportedRefPtr(icmp->getOperand(0)->getType())) {
+              auto pred = icmp->getPredicate();
+              if (pred != llvm::CmpInst::ICMP_EQ &&
+                  pred != llvm::CmpInst::ICMP_NE) {
+                return false;
+              }
+            }
+            break;
+          }
           case llvm::Instruction::PtrToInt:
             if (!isSupportedLinearMemPtr(inst.getOperand(0)->getType())) {
               return false;
@@ -435,8 +613,16 @@ struct Lifter {
           }
           case llvm::Instruction::ExtractValue: {
             auto* ev = llvm::cast<llvm::ExtractValueInst>(&inst);
-            if (!isSupportedOverflowStruct(ev->getAggregateOperand()->getType()) ||
-                ev->getNumIndices() != 1 || ev->getIndices()[0] > 1) {
+            if (!isSupportedTupleStruct(ev->getAggregateOperand()->getType()) ||
+                ev->getNumIndices() != 1) {
+              return false;
+            }
+            break;
+          }
+          case llvm::Instruction::InsertValue: {
+            auto* iv = llvm::cast<llvm::InsertValueInst>(&inst);
+            if (!isSupportedTupleStruct(iv->getType()) ||
+                iv->getNumIndices() != 1) {
               return false;
             }
             break;
@@ -488,6 +674,611 @@ struct Lifter {
           if (!isValueSupported(v)) {
             return false;
           }
+        }
+      }
+    }
+    return true;
+  }
+
+  // Step 2: Monotone fixed-point Binaryen Type recovery via LUBFinder for
+  // non-integral reference pointers and tuple structs containing references.
+  void recoverTypes() {
+    auto* F = state.llvmFunc;
+    for (const auto& arg : F->args()) {
+      Type wt = state.wasmFunc->getLocalType(arg.getArgNo());
+      if (isSupportedRefPtr(arg.getType())) {
+        recoveredTypes[&arg] = wt;
+      }
+    }
+
+    auto setRefType = [&](const llvm::Value* v, Type t) -> bool {
+      if (t == Type::unreachable) {
+        return false;
+      }
+      auto it = recoveredTypes.find(v);
+      if (it == recoveredTypes.end() || it->second != t) {
+        recoveredTypes[v] = t;
+        return true;
+      }
+      return false;
+    };
+
+    auto setStructTypes = [&](const llvm::Value* v,
+                              const std::vector<Type>& elems) -> bool {
+      auto it = recoveredStructTypes.find(v);
+      if (it == recoveredStructTypes.end() || it->second != elems) {
+        recoveredStructTypes[v] = elems;
+        return true;
+      }
+      return false;
+    };
+
+    // Seed direct producers (global loads & opaque calls with fixed types).
+    for (const auto* bb : rpoBlocks) {
+      for (const auto& inst : *bb) {
+        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+          if (ld->getPointerAddressSpace() == kGlobalAddrSpace &&
+              isSupportedRefPtr(ld->getType())) {
+            auto* gv = llvm::cast<llvm::GlobalVariable>(ld->getPointerOperand());
+            Name gName = state.globalVarToName.at(gv);
+            setRefType(ld, state.wasmModule->getGlobal(gName)->type);
+          }
+          continue;
+        }
+        if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+          auto* callee = call->getCalledFunction();
+          auto opIt = state.opaqueOps.find(callee);
+          if (opIt != state.opaqueOps.end()) {
+            Type resTy = opIt->second.resultType;
+            if (isSupportedRefPtr(call->getType()) && resTy.isRef()) {
+              setRefType(call, resTy);
+            } else if (auto* st = llvm::dyn_cast<llvm::StructType>(call->getType());
+                       st && resTy.isTuple()) {
+              std::vector<Type> elems;
+              elems.reserve(resTy.size());
+              for (Type e : resTy) {
+                elems.push_back(e);
+              }
+              setStructTypes(call, elems);
+            }
+          } else if (isOverflowIntrinsicCall(call)) {
+            auto* st = llvm::cast<llvm::StructType>(call->getType());
+            setStructTypes(call, {llvmValToWasmType(st->getElementType(0)), Type::i32});
+          }
+        }
+      }
+    }
+
+    // Fixed-point propagation through PHIs, Selects, Freezes, Insert/Extract,
+    // and operand-refined GC ops.
+    bool changed = true;
+    for (unsigned iter = 0; changed && iter < 64; ++iter) {
+      changed = false;
+      for (const auto* bb : rpoBlocks) {
+        for (const auto& inst : *bb) {
+          if (isSupportedRefPtr(inst.getType())) {
+            if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+              LUBFinder lub;
+              for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+                const llvm::Value* in = phi->getIncomingValue(i);
+                if (llvm::isa<llvm::UndefValue>(in)) {
+                  continue;
+                }
+                Type t = getRecoveredType(in);
+                if (t != Type::unreachable) {
+                  lub.note(t);
+                }
+              }
+              if (lub.noted()) {
+                changed |= setRefType(phi, lub.getLUB());
+              }
+            } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+              LUBFinder lub;
+              for (const llvm::Value* arm :
+                   {sel->getTrueValue(), sel->getFalseValue()}) {
+                if (llvm::isa<llvm::UndefValue>(arm)) {
+                  continue;
+                }
+                Type t = getRecoveredType(arm);
+                if (t != Type::unreachable) {
+                  lub.note(t);
+                }
+              }
+              if (lub.noted()) {
+                changed |= setRefType(sel, lub.getLUB());
+              }
+            } else if (llvm::isa<llvm::FreezeInst>(&inst) ||
+                       llvm::isa<llvm::BitCastInst>(&inst)) {
+              changed |= setRefType(&inst, getRecoveredType(inst.getOperand(0)));
+            } else if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(&inst)) {
+              Type t = getRecoveredTupleElemType(ev->getAggregateOperand(),
+                                                 ev->getIndices()[0]);
+              changed |= setRefType(ev, t);
+            } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+              auto opIt = state.opaqueOps.find(call->getCalledFunction());
+              if (opIt != state.opaqueOps.end()) {
+                const auto& info = opIt->second;
+                if (info.kind == OpaqueOpKind::StructGet) {
+                  Type rTy = getRecoveredType(call->getArgOperand(0));
+                  if (rTy.isRef() && !rTy.isBottomRef() &&
+                      rTy.getHeapType().isStruct()) {
+                    changed |= setRefType(
+                      call,
+                      rTy.getHeapType().getStruct().fields[info.fieldIdx].type);
+                  } else if (rTy.isBottomRef() && info.resultType.isRef()) {
+                    changed |= setRefType(
+                      call,
+                      Type(info.resultType.getHeapType().getBottom(), NonNullable));
+                  }
+                } else if (info.kind == OpaqueOpKind::ArrayGet) {
+                  Type rTy = getRecoveredType(call->getArgOperand(0));
+                  if (rTy.isRef() && !rTy.isBottomRef() &&
+                      rTy.getHeapType().isArray()) {
+                    changed |= setRefType(
+                      call, rTy.getHeapType().getArray().element.type);
+                  } else if (rTy.isBottomRef() && info.resultType.isRef()) {
+                    changed |= setRefType(
+                      call,
+                      Type(info.resultType.getHeapType().getBottom(), NonNullable));
+                  }
+                } else if (info.kind == OpaqueOpKind::RefGetDesc) {
+                  Type rTy = getRecoveredType(call->getArgOperand(0));
+                  if (rTy.isRef() && !rTy.isBottomRef()) {
+                    if (auto desc = rTy.getHeapType().getDescriptorType()) {
+                      changed |= setRefType(
+                        call, Type(*desc, NonNullable, rTy.getExactness()));
+                    }
+                  } else if (rTy.isBottomRef()) {
+                    changed |= setRefType(call, rTy.with(NonNullable));
+                  }
+                } else if (info.kind == OpaqueOpKind::RefAs &&
+                           info.refAsOp == RefAsNonNull) {
+                  Type rTy = getRecoveredType(call->getArgOperand(0));
+                  if (rTy.isRef()) {
+                    changed |= setRefType(call, rTy.with(NonNullable));
+                  }
+                } else if (info.kind == OpaqueOpKind::CallRef) {
+                  const llvm::Value* tgt =
+                    call->getArgOperand(call->arg_size() - 1);
+                  Type tTy = getRecoveredType(tgt);
+                  if (tTy.isRef() && !tTy.isBottomRef() &&
+                      tTy.getHeapType().isSignature()) {
+                    Type res = tTy.getHeapType().getSignature().results;
+                    if (res.isRef()) {
+                      changed |= setRefType(call, res);
+                    }
+                  }
+                }
+              }
+            }
+          } else if (auto* st = llvm::dyn_cast<llvm::StructType>(inst.getType())) {
+            unsigned n = st->getNumElements();
+            if (auto* iv = llvm::dyn_cast<llvm::InsertValueInst>(&inst)) {
+              std::vector<Type> elems(n, Type::unreachable);
+              for (unsigned i = 0; i < n; ++i) {
+                elems[i] = getRecoveredTupleElemType(iv->getAggregateOperand(), i);
+              }
+              unsigned idx = iv->getIndices()[0];
+              elems[idx] = getRecoveredType(iv->getInsertedValueOperand());
+              changed |= setStructTypes(iv, elems);
+            } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+              std::vector<Type> elems(n, Type::unreachable);
+              for (unsigned i = 0; i < n; ++i) {
+                if (!isSupportedRefPtr(st->getElementType(i))) {
+                  elems[i] = llvmValToWasmType(st->getElementType(i));
+                  continue;
+                }
+                LUBFinder lub;
+                for (unsigned k = 0; k < phi->getNumIncomingValues(); ++k) {
+                  const llvm::Value* in = phi->getIncomingValue(k);
+                  if (llvm::isa<llvm::UndefValue>(in)) {
+                    continue;
+                  }
+                  Type t = getRecoveredTupleElemType(in, i);
+                  if (t != Type::unreachable) {
+                    lub.note(t);
+                  }
+                }
+                if (lub.noted()) {
+                  elems[i] = lub.getLUB();
+                }
+              }
+              changed |= setStructTypes(phi, elems);
+            } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+              std::vector<Type> elems(n, Type::unreachable);
+              for (unsigned i = 0; i < n; ++i) {
+                if (!isSupportedRefPtr(st->getElementType(i))) {
+                  elems[i] = llvmValToWasmType(st->getElementType(i));
+                  continue;
+                }
+                LUBFinder lub;
+                for (const llvm::Value* arm :
+                     {sel->getTrueValue(), sel->getFalseValue()}) {
+                  if (llvm::isa<llvm::UndefValue>(arm)) {
+                    continue;
+                  }
+                  Type t = getRecoveredTupleElemType(arm, i);
+                  if (t != Type::unreachable) {
+                    lub.note(t);
+                  }
+                }
+                if (lub.noted()) {
+                  elems[i] = lub.getLUB();
+                }
+              }
+              changed |= setStructTypes(sel, elems);
+            } else if (llvm::isa<llvm::FreezeInst>(&inst)) {
+              std::vector<Type> elems(n, Type::unreachable);
+              for (unsigned i = 0; i < n; ++i) {
+                elems[i] = getRecoveredTupleElemType(inst.getOperand(0), i);
+              }
+              changed |= setStructTypes(&inst, elems);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Defensive subtype check for every reference-consuming site. If LLVM's
+  // transforms ever widened a ref type beyond what Wasm validation permits,
+  // bail out safely and keep the original Binaryen function untouched.
+  bool verifyRefTypes() const {
+    auto checkSub = [&](const llvm::Value* v, Type expected) -> bool {
+      if (!expected.isRef()) {
+        return true;
+      }
+      if (llvm::isa<llvm::UndefValue>(v)) {
+        return true;
+      }
+      Type actual = getRecoveredType(v);
+      if (actual == Type::unreachable) {
+        return true;
+      }
+      // Match sanitizeLocalType: if !hasGC(), non-param locals widen to top
+      // nullable, so check against sanitized local type when needed.
+      if (llvm::isa<llvm::Instruction>(v) && !inlinedInsts.contains(llvm::cast<llvm::Instruction>(v))) {
+        actual = sanitizeLocalType(actual);
+      }
+      return Type::isSubType(actual, expected);
+    };
+
+    auto checkTupleSub = [&](const llvm::Value* agg, Type expected) -> bool {
+      if (!expected.isTuple()) {
+        return checkSub(agg, expected);
+      }
+      if (llvm::isa<llvm::UndefValue>(agg)) {
+        return true;
+      }
+      for (unsigned i = 0; i < expected.size(); ++i) {
+        if (!expected[i].isRef()) {
+          continue;
+        }
+        Type actual = getRecoveredTupleElemType(agg, i);
+        if (actual == Type::unreachable) {
+          continue;
+        }
+        actual = sanitizeLocalType(actual);
+        if (!Type::isSubType(actual, expected[i])) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    for (const auto* bb : rpoBlocks) {
+      for (const auto& inst : *bb) {
+        if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
+          if (ret->getReturnValue()) {
+            if (!checkTupleSub(ret->getReturnValue(),
+                               state.wasmFunc->getResults())) {
+              return false;
+            }
+          }
+          continue;
+        }
+        if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          if (st->getPointerAddressSpace() == kGlobalAddrSpace) {
+            auto* gv = llvm::cast<llvm::GlobalVariable>(st->getPointerOperand());
+            auto* g = state.wasmModule->getGlobal(state.globalVarToName.at(gv));
+            if (!checkSub(st->getValueOperand(), g->type)) {
+              return false;
+            }
+          }
+          continue;
+        }
+        if (auto* icmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+          if (isSupportedRefPtr(icmp->getOperand(0)->getType())) {
+            const llvm::Value* l = icmp->getOperand(0);
+            const llvm::Value* r = icmp->getOperand(1);
+            bool lNull = llvm::isa<llvm::ConstantPointerNull>(l);
+            bool rNull = llvm::isa<llvm::ConstantPointerNull>(r);
+            if (!lNull && !rNull) {
+              unsigned as = l->getType()->getPointerAddressSpace();
+              if (!state.wasmModule->features.hasGC()) {
+                return false;
+              }
+              if (as != kRefAnyAS && as != kRefAnyAS + kSharedRefOffset) {
+                return false;
+              }
+              Shareability share =
+                isSharedRefAddrSpace(as) ? Shared : Unshared;
+              Type eqNull(HeapType(HeapType::eq).getBasic(share), Nullable);
+              if (!checkSub(l, eqNull) || !checkSub(r, eqNull)) {
+                return false;
+              }
+            }
+          }
+          continue;
+        }
+        auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (!call) {
+          continue;
+        }
+        auto opIt = state.opaqueOps.find(call->getCalledFunction());
+        if (opIt == state.opaqueOps.end()) {
+          continue;
+        }
+        const auto& info = opIt->second;
+        switch (info.kind) {
+          case OpaqueOpKind::Call:
+          case OpaqueOpKind::ReturnCall: {
+            Signature sig = state.wasmModule->getFunction(info.name)->getSig();
+            Index i = 0;
+            for (Type p : sig.params) {
+              if (!checkSub(call->getArgOperand(i++), p)) {
+                return false;
+              }
+            }
+            break;
+          }
+          case OpaqueOpKind::CallIndirect:
+          case OpaqueOpKind::ReturnCallIndirect: {
+            Signature sig = info.heapType.getSignature();
+            Index i = 0;
+            for (Type p : sig.params) {
+              if (!checkSub(call->getArgOperand(i++), p)) {
+                return false;
+              }
+            }
+            break;
+          }
+          case OpaqueOpKind::CallRef:
+          case OpaqueOpKind::ReturnCallRef: {
+            Signature sig = info.heapType.getSignature();
+            Index i = 0;
+            for (Type p : sig.params) {
+              if (!checkSub(call->getArgOperand(i++), p)) {
+                return false;
+              }
+            }
+            if (!checkSub(call->getArgOperand(i), Type(info.heapType, Nullable))) {
+              return false;
+            }
+            break;
+          }
+          case OpaqueOpKind::Throw: {
+            Tag* tag = state.wasmModule->getTag(info.name);
+            Index i = 0;
+            for (Type p : tag->params()) {
+              if (!checkSub(call->getArgOperand(i++), p)) {
+                return false;
+              }
+            }
+            break;
+          }
+          case OpaqueOpKind::ThrowRef: {
+            unsigned as = call->getArgOperand(0)->getType()->getPointerAddressSpace();
+            Shareability share = isSharedRefAddrSpace(as) ? Shared : Unshared;
+            if (!checkSub(call->getArgOperand(0),
+                          Type(HeapType(HeapType::exn).getBasic(share), Nullable))) {
+              return false;
+            }
+            break;
+          }
+          case OpaqueOpKind::RefAs: {
+            if (info.refAsOp == AnyConvertExtern) {
+              Shareability share = info.resultType.getHeapType().getShared();
+              if (!checkSub(call->getArgOperand(0),
+                            Type(HeapType(HeapType::ext).getBasic(share), Nullable))) {
+                return false;
+              }
+            } else if (info.refAsOp == ExternConvertAny) {
+              Shareability share = info.resultType.getHeapType().getShared();
+              if (!checkSub(call->getArgOperand(0),
+                            Type(HeapType(HeapType::any).getBasic(share), Nullable))) {
+                return false;
+              }
+            }
+            break;
+          }
+          case OpaqueOpKind::I31Get:
+            if (!checkSub(call->getArgOperand(0),
+                          Type(HeapType(HeapType::i31).getBasic(info.share), Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::RefTest:
+          case OpaqueOpKind::RefCast:
+          case OpaqueOpKind::RefTestDescEq: {
+            Type refTy = getEffectiveWasmType(call->getArgOperand(0));
+            if (!refTy.isRef() || !refTy.isCastable() ||
+                refTy.getHeapType().getTop() !=
+                  info.targetType.getHeapType().getTop()) {
+              return false;
+            }
+            if (info.hasDesc) {
+              const llvm::Value* descVal = call->getArgOperand(1);
+              if (!llvm::isa<llvm::UndefValue>(descVal)) {
+                Type dTy = getEffectiveWasmType(descVal);
+                if (!dTy.isRef()) {
+                  return false;
+                }
+                if (!dTy.isBottomRef()) {
+                  auto described = dTy.getHeapType().getDescribedType();
+                  if (!described ||
+                      *described != info.targetType.getHeapType() ||
+                      dTy.getExactness() != info.targetType.getExactness()) {
+                    return false;
+                  }
+                }
+              }
+            }
+            break;
+          }
+          case OpaqueOpKind::RefGetDesc:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::StructNew: {
+            const auto& fields = info.heapType.getStruct().fields;
+            unsigned argIdx = 0;
+            if (!info.isWithDefault) {
+              for (const auto& f : fields) {
+                if (!checkSub(call->getArgOperand(argIdx++), f.type)) {
+                  return false;
+                }
+              }
+            }
+            if (info.hasDesc) {
+              auto descHT = info.heapType.getDescriptorType();
+              if (!descHT ||
+                  !checkSub(call->getArgOperand(argIdx),
+                            Type(*descHT, Nullable, Exact))) {
+                return false;
+              }
+            }
+            break;
+          }
+          case OpaqueOpKind::StructGet:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::StructSet:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable)) ||
+                !checkSub(call->getArgOperand(1),
+                          info.heapType.getStruct().fields[info.fieldIdx].type)) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::ArrayNew:
+            if (!info.isWithDefault &&
+                !checkSub(call->getArgOperand(0),
+                          info.heapType.getArray().element.type)) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::ArrayNewFixed: {
+            Type elemTy = info.heapType.getArray().element.type;
+            for (unsigned i = 0; i < call->arg_size(); ++i) {
+              if (!checkSub(call->getArgOperand(i), elemTy)) {
+                return false;
+              }
+            }
+            break;
+          }
+          case OpaqueOpKind::ArrayGet:
+          case OpaqueOpKind::ArrayLoad:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::ArraySet:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable)) ||
+                !checkSub(call->getArgOperand(2),
+                          info.heapType.getArray().element.type)) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::ArrayStore:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::ArrayLen:
+            if (!checkSub(call->getArgOperand(0),
+                          Type(HeapType(HeapType::array).getBasic(info.share), Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::ArrayCopy:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable)) ||
+                !checkSub(call->getArgOperand(2),
+                          Type(info.secondaryHeapType, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::ArrayFill:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable)) ||
+                !checkSub(call->getArgOperand(2),
+                          info.heapType.getArray().element.type)) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::ArrayInitData:
+          case OpaqueOpKind::ArrayInitElem:
+            if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::TableSet:
+            if (!checkSub(call->getArgOperand(1),
+                          state.wasmModule->getTable(info.name)->type)) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::TableGrow:
+            if (!checkSub(call->getArgOperand(0),
+                          state.wasmModule->getTable(info.name)->type)) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::TableFill:
+            if (!checkSub(call->getArgOperand(1),
+                          state.wasmModule->getTable(info.name)->type)) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::StringNew:
+            if (info.stringNewOp != StringNewFromCodePoint &&
+                !checkSub(call->getArgOperand(0), Type(info.heapType, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::StringMeasure:
+          case OpaqueOpKind::StringWTF16Get:
+          case OpaqueOpKind::StringSliceWTF:
+            if (!checkSub(call->getArgOperand(0),
+                          Type(HeapType::string, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::StringEncode:
+            if (!checkSub(call->getArgOperand(0),
+                          Type(HeapType::string, Nullable)) ||
+                !checkSub(call->getArgOperand(1), Type(info.heapType, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::StringConcat:
+          case OpaqueOpKind::StringEq:
+            if (!checkSub(call->getArgOperand(0),
+                          Type(HeapType::string, Nullable)) ||
+                !checkSub(call->getArgOperand(1),
+                          Type(HeapType::string, Nullable))) {
+              return false;
+            }
+            break;
+          case OpaqueOpKind::StringTest:
+            if (!checkSub(call->getArgOperand(0),
+                          Type(HeapType::ext, Nullable))) {
+              return false;
+            }
+            break;
+          default:
+            break;
         }
       }
     }
@@ -712,6 +1503,11 @@ struct Lifter {
       return builder.makeConst(Literal(bits).castToF64());
     }
     if (llvm::isa<llvm::UndefValue>(v)) {
+      if (isSupportedRefPtr(v->getType())) {
+        // Poison/undef reference (only reachable on UB paths; PHI/Select/
+        // InsertValue handle undef specially before calling getVal).
+        return builder.makeUnreachable();
+      }
       Type wt = llvmValToWasmType(v->getType());
       return builder.makeConst(Literal::makeZero(wt));
     }
@@ -720,7 +1516,11 @@ struct Lifter {
       return makeIntConst(state.memories[memIdx]->is64() ? 64 : 32, 0);
     }
     if (auto* cpn = llvm::dyn_cast<llvm::ConstantPointerNull>(v)) {
-      unsigned memIdx = linearMemIndex(cpn->getType()->getAddressSpace());
+      unsigned as = cpn->getType()->getAddressSpace();
+      if (isRefAddrSpace(as)) {
+        return builder.makeRefNull(bottomHeapTypeForRefAddrSpace(as));
+      }
+      unsigned memIdx = linearMemIndex(as);
       return makeIntConst(state.memories[memIdx]->is64() ? 64 : 32, 0);
     }
     if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(v)) {
@@ -768,7 +1568,52 @@ struct Lifter {
       }
     }
     Index loc = valueLocals.at(v);
-    return builder.makeLocalGet(loc, llvmValToWasmType(v->getType()));
+    return builder.makeLocalGet(loc, getLocalType(loc));
+  }
+
+  // Returns true if element `idx` of a StructType value is statically undef/poison.
+  bool isTupleElemUndef(const llvm::Value* agg, unsigned idx) const {
+    if (llvm::isa<llvm::UndefValue>(agg)) {
+      return true;
+    }
+    if (auto* cs = llvm::dyn_cast<llvm::ConstantStruct>(agg)) {
+      return llvm::isa<llvm::UndefValue>(cs->getOperand(idx));
+    }
+    if (llvm::isa<llvm::ConstantAggregateZero>(agg)) {
+      return false;
+    }
+    auto it = tupleElemLocals.find(agg);
+    return it == tupleElemLocals.end() || it->second[idx] == kNoLocal;
+  }
+
+  Expression* getTupleElemVal(const llvm::Value* agg, unsigned idx) {
+    auto* st = llvm::cast<llvm::StructType>(agg->getType());
+    auto* elemTy = st->getElementType(idx);
+    if (llvm::isa<llvm::ConstantAggregateZero>(agg)) {
+      if (isSupportedRefPtr(elemTy)) {
+        return builder.makeRefNull(
+          bottomHeapTypeForRefAddrSpace(elemTy->getPointerAddressSpace()));
+      }
+      return builder.makeConst(Literal::makeZero(llvmValToWasmType(elemTy)));
+    }
+    if (auto* cs = llvm::dyn_cast<llvm::ConstantStruct>(agg)) {
+      return getVal(cs->getOperand(idx));
+    }
+    if (llvm::isa<llvm::UndefValue>(agg)) {
+      if (isSupportedRefPtr(elemTy)) {
+        return builder.makeUnreachable();
+      }
+      return builder.makeConst(Literal::makeZero(llvmValToWasmType(elemTy)));
+    }
+    const auto& locs = tupleElemLocals.at(agg);
+    Index loc = locs[idx];
+    if (loc == kNoLocal) {
+      if (isSupportedRefPtr(elemTy)) {
+        return builder.makeUnreachable();
+      }
+      return builder.makeConst(Literal::makeZero(llvmValToWasmType(elemTy)));
+    }
+    return builder.makeLocalGet(loc, getLocalType(loc));
   }
 
   Index materialize(Expression* expr, Type ty, Block* targetBlock) {
@@ -1162,6 +2007,275 @@ struct Lifter {
           info.heapType,
           info.kind == OpaqueOpKind::ReturnCallIndirect);
       }
+      case OpaqueOpKind::CallRef:
+      case OpaqueOpKind::ReturnCallRef: {
+        assert(call->arg_size() >= 1);
+        size_t numOperands = call->arg_size() - 1;
+        std::vector<Expression*> args;
+        args.reserve(numOperands);
+        for (size_t i = 0; i < numOperands; ++i) {
+          args.push_back(getVal(call->getArgOperand(i)));
+        }
+        Expression* targetRef = getVal(call->getArgOperand(numOperands));
+        return builder.makeCallRef(
+          targetRef,
+          args,
+          info.resultType,
+          info.kind == OpaqueOpKind::ReturnCallRef);
+      }
+      case OpaqueOpKind::Throw: {
+        std::vector<Expression*> args;
+        args.reserve(call->arg_size());
+        for (const auto& arg : call->args()) {
+          args.push_back(getVal(arg.get()));
+        }
+        return builder.makeThrow(info.name, args);
+      }
+      case OpaqueOpKind::ThrowRef:
+        return builder.makeThrowRef(getVal(call->getArgOperand(0)));
+      case OpaqueOpKind::RefFunc:
+        return builder.makeRefFunc(info.name, info.resultType);
+      case OpaqueOpKind::RefAs: {
+        Expression* valExpr = getVal(call->getArgOperand(0));
+        if (info.refAsOp == RefAsNonNull && valExpr->type.isNonNullableRef()) {
+          return valExpr;
+        }
+        return builder.makeRefAs(info.refAsOp, valExpr);
+      }
+      case OpaqueOpKind::RefI31:
+        return builder.makeRefI31(getVal(call->getArgOperand(0)), info.share);
+      case OpaqueOpKind::I31Get:
+        return builder.makeI31Get(getVal(call->getArgOperand(0)), info.signed_);
+      case OpaqueOpKind::RefTest: {
+        Expression* refExpr = getVal(call->getArgOperand(0));
+        Type castTy = info.targetType;
+        if (!state.wasmModule->features.hasCustomDescriptors() &&
+            castTy.isExact() && refExpr->type.isRef() &&
+            castTy.with(Nullable) != refExpr->type.with(Nullable)) {
+          castTy = castTy.with(Inexact);
+        }
+        return builder.makeRefTest(refExpr, castTy);
+      }
+      case OpaqueOpKind::RefTestDescEq: {
+        Expression* refExpr = getVal(call->getArgOperand(0));
+        Expression* descExpr = getVal(call->getArgOperand(1));
+        if (descExpr->type.isBottomRef()) {
+          return builder.makeBlock({builder.makeDrop(refExpr),
+                                    builder.makeDrop(descExpr),
+                                    builder.makeUnreachable()});
+        }
+        Type castTy = info.targetType;
+        if (refExpr->type.isNonNullableRef() && castTy.isNullableRef()) {
+          castTy = castTy.with(NonNullable);
+        }
+        Name outName("__llvm_desc_out_" + std::to_string(synthLabelId++));
+        Name hitName("__llvm_desc_hit_" + std::to_string(synthLabelId++));
+        auto* brOn =
+          builder.makeBrOn(BrOnCastDescEq, hitName, refExpr, castTy, descExpr);
+        auto* hitBlk = builder.makeBlock(
+          hitName,
+          {builder.makeDrop(brOn),
+           builder.makeBreak(outName, builder.makeConst(Literal(int32_t(0))))},
+          castTy);
+        return builder.makeBlock(
+          outName,
+          {builder.makeDrop(hitBlk), builder.makeConst(Literal(int32_t(1)))},
+          Type::i32);
+      }
+      case OpaqueOpKind::RefCast: {
+        Expression* refExpr = getVal(call->getArgOperand(0));
+        Type castTy = info.targetType;
+        if (!info.hasDesc) {
+          if (refExpr->type != Type::unreachable &&
+              Type::isSubType(refExpr->type, castTy)) {
+            return refExpr;
+          }
+          if (refExpr->type.isNonNullableRef() && castTy.isNullableRef()) {
+            castTy = castTy.with(NonNullable);
+          }
+          if (!state.wasmModule->features.hasCustomDescriptors() &&
+              castTy.isExact() && refExpr->type.isRef() &&
+              castTy.with(Nullable) != refExpr->type.with(Nullable)) {
+            castTy = castTy.with(Inexact);
+          }
+          return builder.makeRefCast(refExpr, castTy);
+        }
+        Expression* descExpr = getVal(call->getArgOperand(1));
+        if (refExpr->type.isNonNullableRef() && castTy.isNullableRef()) {
+          castTy = castTy.with(NonNullable);
+        }
+        return builder.makeRefCast(refExpr, descExpr, castTy);
+      }
+      case OpaqueOpKind::RefGetDesc:
+        return builder.makeRefGetDesc(getVal(call->getArgOperand(0)));
+      case OpaqueOpKind::StructNew: {
+        std::vector<Expression*> ops;
+        unsigned argIdx = 0;
+        if (!info.isWithDefault) {
+          size_t numFields = info.heapType.getStruct().fields.size();
+          ops.reserve(numFields);
+          for (size_t i = 0; i < numFields; ++i) {
+            ops.push_back(getVal(call->getArgOperand(argIdx++)));
+          }
+        }
+        Expression* descExpr =
+          info.hasDesc ? getVal(call->getArgOperand(argIdx)) : nullptr;
+        return builder.makeStructNew(info.heapType, ops, descExpr);
+      }
+      case OpaqueOpKind::StructGet:
+        return builder.makeStructGet(info.fieldIdx,
+                                     getVal(call->getArgOperand(0)),
+                                     info.order,
+                                     info.resultType,
+                                     info.signed_);
+      case OpaqueOpKind::StructSet:
+        return builder.makeStructSet(info.fieldIdx,
+                                     getVal(call->getArgOperand(0)),
+                                     getVal(call->getArgOperand(1)),
+                                     info.order);
+      case OpaqueOpKind::ArrayNew: {
+        if (info.isWithDefault) {
+          return builder.makeArrayNew(
+            info.heapType, getVal(call->getArgOperand(0)), nullptr);
+        }
+        Expression* initExpr = getVal(call->getArgOperand(0));
+        Expression* sizeExpr = getVal(call->getArgOperand(1));
+        return builder.makeArrayNew(info.heapType, sizeExpr, initExpr);
+      }
+      case OpaqueOpKind::ArrayNewData:
+        return builder.makeArrayNewData(info.heapType,
+                                        info.name,
+                                        getVal(call->getArgOperand(0)),
+                                        getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::ArrayNewElem:
+        return builder.makeArrayNewElem(info.heapType,
+                                        info.name,
+                                        getVal(call->getArgOperand(0)),
+                                        getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::ArrayNewFixed: {
+        std::vector<Expression*> vals;
+        vals.reserve(call->arg_size());
+        for (const auto& arg : call->args()) {
+          vals.push_back(getVal(arg.get()));
+        }
+        return builder.makeArrayNewFixed(info.heapType, vals);
+      }
+      case OpaqueOpKind::ArrayGet:
+        return builder.makeArrayGet(getVal(call->getArgOperand(0)),
+                                    getVal(call->getArgOperand(1)),
+                                    info.order,
+                                    info.resultType,
+                                    info.signed_);
+      case OpaqueOpKind::ArraySet:
+        return builder.makeArraySet(getVal(call->getArgOperand(0)),
+                                    getVal(call->getArgOperand(1)),
+                                    getVal(call->getArgOperand(2)),
+                                    info.order);
+      case OpaqueOpKind::ArrayLoad:
+        return builder.makeArrayLoad(info.bytes,
+                                     info.signed_,
+                                     info.offset,
+                                     info.align,
+                                     getVal(call->getArgOperand(0)),
+                                     getVal(call->getArgOperand(1)),
+                                     info.resultType);
+      case OpaqueOpKind::ArrayStore:
+        return builder.makeArrayStore(info.bytes,
+                                      info.offset,
+                                      info.align,
+                                      getVal(call->getArgOperand(0)),
+                                      getVal(call->getArgOperand(1)),
+                                      getVal(call->getArgOperand(2)));
+      case OpaqueOpKind::ArrayLen:
+        return builder.makeArrayLen(getVal(call->getArgOperand(0)));
+      case OpaqueOpKind::ArrayCopy:
+        return builder.makeArrayCopy(getVal(call->getArgOperand(0)),
+                                     getVal(call->getArgOperand(1)),
+                                     getVal(call->getArgOperand(2)),
+                                     getVal(call->getArgOperand(3)),
+                                     getVal(call->getArgOperand(4)));
+      case OpaqueOpKind::ArrayFill:
+        return builder.makeArrayFill(getVal(call->getArgOperand(0)),
+                                     getVal(call->getArgOperand(1)),
+                                     getVal(call->getArgOperand(2)),
+                                     getVal(call->getArgOperand(3)));
+      case OpaqueOpKind::ArrayInitData:
+        return builder.makeArrayInitData(info.name,
+                                         getVal(call->getArgOperand(0)),
+                                         getVal(call->getArgOperand(1)),
+                                         getVal(call->getArgOperand(2)),
+                                         getVal(call->getArgOperand(3)));
+      case OpaqueOpKind::ArrayInitElem:
+        return builder.makeArrayInitElem(info.name,
+                                         getVal(call->getArgOperand(0)),
+                                         getVal(call->getArgOperand(1)),
+                                         getVal(call->getArgOperand(2)),
+                                         getVal(call->getArgOperand(3)));
+      case OpaqueOpKind::TableGet:
+        return builder.makeTableGet(
+          info.name, getVal(call->getArgOperand(0)), info.resultType);
+      case OpaqueOpKind::TableSet:
+        return builder.makeTableSet(
+          info.name, getVal(call->getArgOperand(0)), getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::TableSize:
+        return builder.makeTableSize(info.name);
+      case OpaqueOpKind::TableGrow:
+        return builder.makeTableGrow(
+          info.name, getVal(call->getArgOperand(0)), getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::TableFill:
+        return builder.makeTableFill(info.name,
+                                     getVal(call->getArgOperand(0)),
+                                     getVal(call->getArgOperand(1)),
+                                     getVal(call->getArgOperand(2)));
+      case OpaqueOpKind::TableCopy:
+        return builder.makeTableCopy(getVal(call->getArgOperand(0)),
+                                     getVal(call->getArgOperand(1)),
+                                     getVal(call->getArgOperand(2)),
+                                     info.name,
+                                     info.secondaryName);
+      case OpaqueOpKind::TableInit:
+        return builder.makeTableInit(info.secondaryName,
+                                     getVal(call->getArgOperand(0)),
+                                     getVal(call->getArgOperand(1)),
+                                     getVal(call->getArgOperand(2)),
+                                     info.name);
+      case OpaqueOpKind::ElemDrop:
+        return builder.makeElemDrop(info.name);
+      case OpaqueOpKind::StringConst:
+        return builder.makeStringConst(info.name);
+      case OpaqueOpKind::StringNew:
+        if (info.stringNewOp == StringNewFromCodePoint) {
+          return builder.makeStringNew(
+            info.stringNewOp, getVal(call->getArgOperand(0)));
+        }
+        return builder.makeStringNew(info.stringNewOp,
+                                     getVal(call->getArgOperand(0)),
+                                     getVal(call->getArgOperand(1)),
+                                     getVal(call->getArgOperand(2)));
+      case OpaqueOpKind::StringMeasure:
+        return builder.makeStringMeasure(
+          info.stringMeasureOp, getVal(call->getArgOperand(0)));
+      case OpaqueOpKind::StringEncode:
+        return builder.makeStringEncode(info.stringEncodeOp,
+                                        getVal(call->getArgOperand(0)),
+                                        getVal(call->getArgOperand(1)),
+                                        getVal(call->getArgOperand(2)));
+      case OpaqueOpKind::StringConcat:
+        return builder.makeStringConcat(
+          getVal(call->getArgOperand(0)), getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::StringEq:
+        return builder.makeStringEq(info.stringEqOp,
+                                    getVal(call->getArgOperand(0)),
+                                    getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::StringTest:
+        return builder.makeStringTest(getVal(call->getArgOperand(0)));
+      case OpaqueOpKind::StringWTF16Get:
+        return builder.makeStringWTF16Get(
+          getVal(call->getArgOperand(0)), getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::StringSliceWTF:
+        return builder.makeStringSliceWTF(getVal(call->getArgOperand(0)),
+                                          getVal(call->getArgOperand(1)),
+                                          getVal(call->getArgOperand(2)));
     }
     WASM_UNREACHABLE("unexpected opaque op kind");
   }
@@ -1940,6 +3054,25 @@ struct Lifter {
       }
       case llvm::Instruction::ICmp: {
         auto* icmp = llvm::cast<llvm::ICmpInst>(&inst);
+        if (isSupportedRefPtr(icmp->getOperand(0)->getType())) {
+          const llvm::Value* l = icmp->getOperand(0);
+          const llvm::Value* r = icmp->getOperand(1);
+          bool isNe = icmp->getPredicate() == llvm::CmpInst::ICMP_NE;
+          bool lNull = llvm::isa<llvm::ConstantPointerNull>(l);
+          bool rNull = llvm::isa<llvm::ConstantPointerNull>(r);
+          if (lNull && rNull) {
+            return builder.makeConst(Literal(int32_t(isNe ? 0 : 1)));
+          }
+          if (lNull || rNull) {
+            Expression* isNull = builder.makeRefIsNull(getVal(lNull ? r : l));
+            return isNe ? static_cast<Expression*>(
+                            builder.makeUnary(EqZInt32, isNull))
+                        : isNull;
+          }
+          Expression* eq = builder.makeRefEq(getVal(l), getVal(r));
+          return isNe ? static_cast<Expression*>(builder.makeUnary(EqZInt32, eq))
+                      : eq;
+        }
         unsigned width = llvmIntOrPtrWidth(icmp->getOperand(0)->getType());
         bool is64 = width > 32;
         Expression* l = getVal(icmp->getOperand(0));
@@ -1995,8 +3128,16 @@ struct Lifter {
                          outBlock);
       }
       case llvm::Instruction::Select: {
-        Expression* t = getVal(inst.getOperand(1));
-        Expression* f = getVal(inst.getOperand(2));
+        const llvm::Value* tv = inst.getOperand(1);
+        const llvm::Value* fv = inst.getOperand(2);
+        if (llvm::isa<llvm::UndefValue>(tv) && !llvm::isa<llvm::UndefValue>(fv)) {
+          return getVal(fv);
+        }
+        if (llvm::isa<llvm::UndefValue>(fv) && !llvm::isa<llvm::UndefValue>(tv)) {
+          return getVal(tv);
+        }
+        Expression* t = getVal(tv);
+        Expression* f = getVal(fv);
         Expression* c = getVal(inst.getOperand(0));
         return builder.makeSelect(c, t, f);
       }
@@ -2004,10 +3145,7 @@ struct Lifter {
         return getVal(inst.getOperand(0));
       case llvm::Instruction::ExtractValue: {
         auto* ev = llvm::cast<llvm::ExtractValueInst>(&inst);
-        auto [valLoc, flagLoc] = structLocals.at(ev->getAggregateOperand());
-        unsigned idx = ev->getIndices()[0];
-        Index loc = (idx == 0) ? valLoc : flagLoc;
-        return builder.makeLocalGet(loc, llvmValToWasmType(ev->getType()));
+        return getTupleElemVal(ev->getAggregateOperand(), ev->getIndices()[0]);
       }
       case llvm::Instruction::Call: {
         auto* call = llvm::cast<llvm::CallInst>(&inst);
@@ -2141,6 +3279,8 @@ struct Lifter {
       case llvm::Instruction::GetElementPtr:
       case llvm::Instruction::Load:
       case llvm::Instruction::Store:
+      case llvm::Instruction::InsertValue:
+      case llvm::Instruction::ExtractValue:
         return false;
       default:
         return true;
@@ -2193,27 +3333,50 @@ struct Lifter {
     struct RegCopy {
       Index dst;
       Index src;
-      Type type;
     };
     struct ConstCopy {
       Index dst;
       const llvm::Value* srcVal;
-      Type type;
+    };
+    struct TupleConstCopy {
+      Index dst;
+      const llvm::Value* agg;
+      unsigned idx;
     };
 
     std::vector<RegCopy> regCopies;
     std::vector<ConstCopy> constCopies;
+    std::vector<TupleConstCopy> tupleConstCopies;
 
     for (const auto& phi : succ->phis()) {
       const llvm::Value* incoming = phi.getIncomingValueForBlock(pred);
       if (llvm::isa<llvm::UndefValue>(incoming)) {
         continue;
       }
+      if (auto* st = llvm::dyn_cast<llvm::StructType>(phi.getType())) {
+        const auto& dstLocs = tupleElemLocals.at(&phi);
+        for (unsigned i = 0; i < st->getNumElements(); ++i) {
+          Index dstLoc = dstLocs[i];
+          if (dstLoc == kNoLocal || isTupleElemUndef(incoming, i)) {
+            continue;
+          }
+          if (llvm::isa<llvm::ConstantAggregateZero>(incoming) ||
+              llvm::isa<llvm::ConstantStruct>(incoming)) {
+            tupleConstCopies.push_back(TupleConstCopy{dstLoc, incoming, i});
+          } else {
+            Index srcLoc = tupleElemLocals.at(incoming)[i];
+            if (srcLoc != kNoLocal && srcLoc != dstLoc) {
+              regCopies.push_back(RegCopy{dstLoc, srcLoc});
+            }
+          }
+        }
+        continue;
+      }
+
       Index dstLoc = valueLocals.at(&phi);
-      Type ty = llvmValToWasmType(phi.getType());
 
       if (isConstantLike(incoming)) {
-        constCopies.push_back(ConstCopy{dstLoc, incoming, ty});
+        constCopies.push_back(ConstCopy{dstLoc, incoming});
       } else {
         Index srcLoc;
         if (auto* arg = llvm::dyn_cast<llvm::Argument>(incoming)) {
@@ -2222,12 +3385,12 @@ struct Lifter {
           srcLoc = valueLocals.at(incoming);
         }
         if (srcLoc != dstLoc) {
-          regCopies.push_back(RegCopy{dstLoc, srcLoc, ty});
+          regCopies.push_back(RegCopy{dstLoc, srcLoc});
         }
       }
     }
 
-    if (regCopies.empty() && constCopies.empty()) {
+    if (regCopies.empty() && constCopies.empty() && tupleConstCopies.empty()) {
       return nullptr;
     }
 
@@ -2250,13 +3413,14 @@ struct Lifter {
       if (readyIdx != -1) {
         auto c = regCopies[readyIdx];
         regCopies.erase(regCopies.begin() + readyIdx);
-        block->list.push_back(
-          builder.makeLocalSet(c.dst, builder.makeLocalGet(c.src, c.type)));
+        block->list.push_back(builder.makeLocalSet(
+          c.dst, builder.makeLocalGet(c.src, getLocalType(c.src))));
       } else {
         auto c = regCopies.back();
-        Index tmp = allocLocal(c.type);
+        Type dstTy = getLocalType(c.dst);
+        Index tmp = allocLocal(dstTy);
         block->list.push_back(
-          builder.makeLocalSet(tmp, builder.makeLocalGet(c.dst, c.type)));
+          builder.makeLocalSet(tmp, builder.makeLocalGet(c.dst, dstTy)));
         for (auto& other : regCopies) {
           if (other.src == c.dst) {
             other.src = tmp;
@@ -2267,6 +3431,10 @@ struct Lifter {
 
     for (const auto& c : constCopies) {
       block->list.push_back(builder.makeLocalSet(c.dst, getVal(c.srcVal)));
+    }
+    for (const auto& c : tupleConstCopies) {
+      block->list.push_back(
+        builder.makeLocalSet(c.dst, getTupleElemVal(c.agg, c.idx)));
     }
 
     block->finalize();
@@ -2381,22 +3549,39 @@ struct Lifter {
       return false;
     }
 
+    recoverTypes();
+
     for (const auto* bb : rpoBlocks) {
       computeInlinedInsts(bb);
       computeElidedCheckMems(bb);
     }
+
+    if (!verifyRefTypes()) {
+      return false;
+    }
+
     for (const auto* bb : rpoBlocks) {
       for (const auto& inst : *bb) {
         if (inst.getType()->isVoidTy() || inlinedInsts.contains(&inst)) {
           continue;
         }
-        if (isSupportedOverflowStruct(inst.getType())) {
-          auto* st = llvm::cast<llvm::StructType>(inst.getType());
-          Index vLoc = allocLocal(llvmValToWasmType(st->getElementType(0)));
-          Index fLoc = allocLocal(Type::i32);
-          structLocals[&inst] = {vLoc, fLoc};
+        if (auto* st = llvm::dyn_cast<llvm::StructType>(inst.getType())) {
+          unsigned n = st->getNumElements();
+          std::vector<Index> locs(n, kNoLocal);
+          if (isOverflowIntrinsicCall(&inst)) {
+            locs[0] = allocLocal(llvmValToWasmType(st->getElementType(0)));
+            locs[1] = allocLocal(Type::i32);
+          } else {
+            for (unsigned i = 0; i < n; ++i) {
+              Type et = getRecoveredTupleElemType(&inst, i);
+              if (et != Type::unreachable) {
+                locs[i] = allocLocal(et);
+              }
+            }
+          }
+          tupleElemLocals[&inst] = std::move(locs);
         } else {
-          valueLocals[&inst] = allocLocal(llvmValToWasmType(inst.getType()));
+          valueLocals[&inst] = allocLocal(getEffectiveWasmType(&inst));
         }
       }
     }
@@ -2417,21 +3602,93 @@ struct Lifter {
           continue;
         }
 
-        if (isSupportedOverflowStruct(inst.getType())) {
-          auto* call = llvm::cast<llvm::CallInst>(&inst);
-          auto [vLoc, fLoc] = structLocals.at(&inst);
-          unsigned width =
-            call->getArgOperand(0)->getType()->getIntegerBitWidth();
-          Type wt = width > 32 ? Type::i64 : Type::i32;
-          Index aLoc = materialize(getVal(call->getArgOperand(0)), wt, wasmBlk);
-          Index bLoc = materialize(getVal(call->getArgOperand(1)), wt, wasmBlk);
-          emitOverflowIntrinsic(width,
-                                aLoc,
-                                bLoc,
-                                call->getCalledFunction()->getIntrinsicID(),
-                                wasmBlk,
-                                vLoc,
-                                fLoc);
+        if (auto* st = llvm::dyn_cast<llvm::StructType>(inst.getType())) {
+          const auto& locs = tupleElemLocals.at(&inst);
+          unsigned n = st->getNumElements();
+          if (isOverflowIntrinsicCall(&inst)) {
+            auto* call = llvm::cast<llvm::CallInst>(&inst);
+            unsigned width =
+              call->getArgOperand(0)->getType()->getIntegerBitWidth();
+            Type wt = width > 32 ? Type::i64 : Type::i32;
+            Index aLoc = materialize(getVal(call->getArgOperand(0)), wt, wasmBlk);
+            Index bLoc = materialize(getVal(call->getArgOperand(1)), wt, wasmBlk);
+            emitOverflowIntrinsic(width,
+                                  aLoc,
+                                  bLoc,
+                                  call->getCalledFunction()->getIntrinsicID(),
+                                  wasmBlk,
+                                  locs[0],
+                                  locs[1]);
+          } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+            auto* callee = call->getCalledFunction();
+            const auto& info = state.opaqueOps.at(callee);
+            Expression* callExpr = lowerOpaqueCall(call, info);
+            Index tmpLoc = allocLocal(info.resultType);
+            wasmBlk->list.push_back(builder.makeLocalSet(tmpLoc, callExpr));
+            Type tmpTy = getLocalType(tmpLoc);
+            for (unsigned i = 0; i < n; ++i) {
+              if (locs[i] != kNoLocal) {
+                wasmBlk->list.push_back(builder.makeLocalSet(
+                  locs[i],
+                  builder.makeTupleExtract(builder.makeLocalGet(tmpLoc, tmpTy),
+                                           i)));
+              }
+            }
+          } else if (auto* iv = llvm::dyn_cast<llvm::InsertValueInst>(&inst)) {
+            unsigned insertIdx = iv->getIndices()[0];
+            for (unsigned i = 0; i < n; ++i) {
+              if (locs[i] == kNoLocal) {
+                continue;
+              }
+              if (i == insertIdx) {
+                if (!llvm::isa<llvm::UndefValue>(iv->getInsertedValueOperand())) {
+                  wasmBlk->list.push_back(builder.makeLocalSet(
+                    locs[i], getVal(iv->getInsertedValueOperand())));
+                }
+              } else if (!isTupleElemUndef(iv->getAggregateOperand(), i)) {
+                wasmBlk->list.push_back(builder.makeLocalSet(
+                  locs[i], getTupleElemVal(iv->getAggregateOperand(), i)));
+              }
+            }
+          } else if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+            Index condLoc =
+              materialize(getVal(sel->getCondition()), Type::i32, wasmBlk);
+            const llvm::Value* tv = sel->getTrueValue();
+            const llvm::Value* fv = sel->getFalseValue();
+            for (unsigned i = 0; i < n; ++i) {
+              if (locs[i] == kNoLocal) {
+                continue;
+              }
+              bool tUndef = isTupleElemUndef(tv, i);
+              bool fUndef = isTupleElemUndef(fv, i);
+              if (tUndef && fUndef) {
+                continue;
+              }
+              if (tUndef) {
+                wasmBlk->list.push_back(
+                  builder.makeLocalSet(locs[i], getTupleElemVal(fv, i)));
+              } else if (fUndef) {
+                wasmBlk->list.push_back(
+                  builder.makeLocalSet(locs[i], getTupleElemVal(tv, i)));
+              } else {
+                wasmBlk->list.push_back(builder.makeLocalSet(
+                  locs[i],
+                  builder.makeSelect(builder.makeLocalGet(condLoc, Type::i32),
+                                     getTupleElemVal(tv, i),
+                                     getTupleElemVal(fv, i))));
+              }
+            }
+          } else if (llvm::isa<llvm::FreezeInst>(&inst)) {
+            const llvm::Value* op0 = inst.getOperand(0);
+            for (unsigned i = 0; i < n; ++i) {
+              if (locs[i] != kNoLocal && !isTupleElemUndef(op0, i)) {
+                wasmBlk->list.push_back(
+                  builder.makeLocalSet(locs[i], getTupleElemVal(op0, i)));
+              }
+            }
+          } else {
+            return false;
+          }
           continue;
         }
 
@@ -2457,8 +3714,19 @@ struct Lifter {
       if (wasmBlk->list.empty() ||
           wasmBlk->list.back()->type != Type::unreachable) {
         if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(term)) {
-          Expression* retVal =
-            ret->getReturnValue() ? getVal(ret->getReturnValue()) : nullptr;
+          Expression* retVal = nullptr;
+          if (const llvm::Value* rv = ret->getReturnValue()) {
+            if (auto* st = llvm::dyn_cast<llvm::StructType>(rv->getType())) {
+              std::vector<Expression*> elems;
+              elems.reserve(st->getNumElements());
+              for (unsigned i = 0; i < st->getNumElements(); ++i) {
+                elems.push_back(getTupleElemVal(rv, i));
+              }
+              retVal = builder.makeTupleMake(elems);
+            } else {
+              retVal = getVal(rv);
+            }
+          }
           wasmBlk->list.push_back(builder.makeReturn(retVal));
         } else if (llvm::isa<llvm::UnreachableInst>(term)) {
           wasmBlk->list.push_back(builder.makeUnreachable());
