@@ -1,0 +1,150 @@
+;; REQUIRES: llvm-opt
+;; RUN: wasm-opt %s --llvm -S -o - | filecheck %s
+;; RUN: wasm-opt %s --fuzz-exec --llvm -o /dev/null
+
+(module
+ ;; Closed-form loop: sum 1 n times -> O(1) select (no loop!)
+ ;; CHECK:      (func $loop-count (param $0 i32) (result i32)
+ ;; CHECK-NOT:  (loop
+ ;; CHECK:      (select
+ (func $loop-count (export "loop_count") (param $n i32) (result i32)
+  (local $i i32)
+  (local $s i32)
+  (block $done
+   (loop $loop
+    (br_if $done (i32.ge_s (local.get $i) (local.get $n)))
+    (local.set $s (i32.add (local.get $s) (i32.const 1)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br $loop)
+   )
+  )
+  (local.get $s)
+ )
+
+ ;; Closed-form arithmetic sum: 0 + 1 + ... + (n - 1) -> O(1) formula (no loop!)
+ ;; CHECK:      (func $loop-sum (param $0 i32) (result i32)
+ ;; CHECK-NOT:  (loop
+ ;; CHECK:      (i64.mul
+ (func $loop-sum (export "loop_sum") (param $n i32) (result i32)
+  (local $i i32)
+  (local $s i32)
+  (block $done
+   (loop $loop
+    (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+    (local.set $s (i32.add (local.get $s) (local.get $i)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br $loop)
+   )
+  )
+  (local.get $s)
+ )
+
+ ;; PHI swap cycle: swap a and b on each iteration.
+ ;; CHECK:      (func $phi-swap (param $0 i32) (param $1 i32) (param $2 i32) (result i32)
+ ;; CHECK:      (loop
+ (func $phi-swap (export "phi_swap") (param $n i32) (param $a i32) (param $b i32) (result i32)
+  (local $t i32)
+  (block $done
+   (loop $loop
+    (br_if $done (i32.le_s (local.get $n) (i32.const 0)))
+    (local.set $t (local.get $a))
+    (local.set $a (local.get $b))
+    (local.set $b (local.get $t))
+    (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+    (br $loop)
+   )
+  )
+  (local.get $a)
+ )
+
+ ;; Exact Wasm rem_s(INT_MIN, -1) == 0 (never traps, never UB!).
+ ;; CHECK:      (func $rem-s-intmin (result i32)
+ ;; CHECK-NEXT:  (i32.const 0)
+ ;; CHECK-NEXT: )
+ (func $rem-s-intmin (export "rem_s_intmin") (result i32)
+  (i32.rem_s (i32.const -2147483648) (i32.const -1))
+ )
+
+ ;; Shift amount >= 32 wraps modulo 32 in Wasm.
+ ;; CHECK:      (func $shift-wrap (param $0 i32) (result i32)
+ ;; CHECK-NEXT:  (i32.shl
+ ;; CHECK-NEXT:   (local.get $0)
+ ;; CHECK-NEXT:   (i32.const 2)
+ ;; CHECK-NEXT:  )
+ ;; CHECK-NEXT: )
+ (func $shift-wrap (export "shift_wrap") (param $x i32) (result i32)
+  (i32.shl (local.get $x) (i32.const 34))
+ )
+
+ ;; Infinite loop must be preserved (no mustprogress UB).
+ ;; CHECK:      (func $inf-loop (param $0 i32) (result i32)
+ ;; CHECK:      (loop
+ ;; CHECK:      (i32.const 42)
+ (func $inf-loop (export "inf_loop") (param $x i32) (result i32)
+  (block $done
+   (loop $loop
+    (br_if $done (i32.eqz (local.get $x)))
+    (br $loop)
+   )
+  )
+  (i32.const 42)
+ )
+
+ ;; Div by known non-zero eliminates guard.
+ ;; CHECK:      (func $div-nonzero (param $0 i32) (param $1 i32) (result i32)
+ ;; CHECK-NEXT:  (i32.div_u
+ ;; CHECK-NEXT:   (local.get $0)
+ ;; CHECK-NEXT:   (i32.or
+ ;; CHECK-NEXT:    (local.get $1)
+ ;; CHECK-NEXT:    (i32.const 1)
+ ;; CHECK-NEXT:   )
+ ;; CHECK-NEXT:  )
+ ;; CHECK-NEXT: )
+ (func $div-nonzero (export "div_nonzero") (param $x i32) (param $y i32) (result i32)
+  (i32.div_u (local.get $x) (i32.or (local.get $y) (i32.const 1)))
+ )
+
+ ;; Sparse if-chain that LLVM converts into a sparse switch: must NOT blow up
+ ;; into a giant br_table!
+ ;; CHECK:      (func $sparse-switch (param $0 i32) (result i32)
+ ;; CHECK-NOT:  br_table
+ (func $sparse-switch (export "sparse_switch") (param $x i32) (result i32)
+  (if (result i32) (i32.eq (local.get $x) (i32.const 100000))
+   (then (i32.const 11))
+   (else
+    (if (result i32) (i32.eq (local.get $x) (i32.const 200000))
+     (then (i32.const 22))
+     (else
+      (if (result i32) (i32.eq (local.get $x) (i32.const 300000))
+       (then (i32.const 33))
+       (else
+        (if (result i32) (i32.eq (local.get $x) (i32.const 400000))
+         (then (i32.const 44))
+         (else
+          (if (result i32) (i32.eq (local.get $x) (i32.const 500000))
+           (then (i32.const 55))
+           (else (i32.const 99))
+          )
+         )
+        )
+       )
+      )
+     )
+    )
+   )
+  )
+ )
+
+ ;; Float min/max/nearest with NaN and -0.0 semantics (double neg folds away).
+ ;; CHECK:      (func $float-ops (param $0 f32) (param $1 f32) (result f32)
+ ;; CHECK-NEXT:  (f32.nearest
+ ;; CHECK-NEXT:   (f32.min
+ ;; CHECK-NEXT:    (local.get $0)
+ ;; CHECK-NEXT:    (local.get $1)
+ ;; CHECK-NEXT:   )
+ ;; CHECK-NEXT:  )
+ ;; CHECK-NEXT: )
+ (func $float-ops (export "float_ops") (param $a f32) (param $b f32) (result f32)
+  (f32.nearest (f32.min (f32.neg (f32.neg (local.get $a))) (local.get $b)))
+ )
+)

@@ -1,5 +1,8 @@
 set(binaryen_llvm_SOURCES
+  BinaryenToLLVM.cpp
   LLVMBridge.cpp
+  LLVMOptimizer.cpp
+  LLVMToBinaryen.cpp
 )
 
 add_library(binaryen_llvm SHARED ${binaryen_llvm_SOURCES})

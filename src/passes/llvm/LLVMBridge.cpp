@@ -15,52 +15,27 @@
  */
 
 #include "passes/llvm/LLVMBridge.h"
+#include "passes/llvm/LLVMState.h"
 
-#include <iostream>
-#include <mutex>
-
-#include "llvm/Config/llvm-config.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
-#include "llvm/Support/TargetSelect.h"
-#include "llvm/Support/raw_ostream.h"
-
-#include "pass.h"
-#include "wasm.h"
 
 namespace wasm::LLVMBridge {
-
-namespace {
-
-void ensureWebAssemblyTargetInitialized() {
-  static std::once_flag flag;
-  std::call_once(flag, []() {
-    LLVMInitializeWebAssemblyTargetInfo();
-    LLVMInitializeWebAssemblyTarget();
-    LLVMInitializeWebAssemblyTargetMC();
-  });
-}
-
-} // namespace
 
 bool optimizeFunction(Module* module,
                       Function* func,
                       const PassOptions& options) {
-  ensureWebAssemblyTargetInitialized();
-
   llvm::LLVMContext ctx;
   llvm::Module llvmMod("byn_llvm", ctx);
+  LLVMState state(module, func, options, ctx, llvmMod);
 
-  if (options.arguments.contains("llvm-dump-ir")) {
-    llvm::errs() << "; [llvm-opt] LLVM " << LLVM_VERSION_STRING
-                 << " initialized for function " << func->name.toString()
-                 << "\n";
+  if (!lowerBinaryenToLLVM(state)) {
+    return false;
   }
-
-  // Phase 0 skeleton: actual lowering/optimization/lifting arrives in Phase 1.
-  (void)module;
-  (void)llvmMod;
-  return false;
+  if (!optimizeLLVMFunction(state)) {
+    return false;
+  }
+  return liftLLVMToBinaryen(state);
 }
 
 } // namespace wasm::LLVMBridge
