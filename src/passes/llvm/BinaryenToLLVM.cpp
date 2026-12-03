@@ -424,6 +424,17 @@ struct Lowerer {
     return agg;
   }
 
+  // Under --traps-never-happen, mark a dereferenced nullable reference argument
+  // as `nonnull noundef` on the call site. In LLVM IR this means UB if the call
+  // is reached with null (without making the call speculatable above guards),
+  // enabling GVN/InstCombine/CVP to eliminate dominated null checks.
+  void markArgNonNullIfTNH(llvm::CallInst* call, unsigned argIdx) {
+    if (state.options.trapsNeverHappen) {
+      call->addParamAttr(argIdx, llvm::Attribute::NonNull);
+      call->addParamAttr(argIdx, llvm::Attribute::NoUndef);
+    }
+  }
+
   void emitTrap() {
     if (state.options.trapsNeverHappen) {
       builder.CreateUnreachable();
@@ -983,6 +994,7 @@ struct Lowerer {
     auto* callee = state.getOrCreateCallRefFunc(
       ht, curr->isReturn, curr->target->type.isNonNullableRef());
     auto* callInst = builder.CreateCall(callee, args);
+    markArgNonNullIfTNH(callInst, static_cast<unsigned>(args.size() - 1));
     if (!curr->isReturn && curr->target->type.isNonNullableRef()) {
       if (auto it = state.wasmModule->indirectCallEffects.find(ht);
           it != state.wasmModule->indirectCallEffects.end()) {
@@ -1104,6 +1116,7 @@ struct Lowerer {
       if (state.options.trapsNeverHappen) {
         call->addFnAttr(llvm::Attribute::WillReturn);
         call->addFnAttr(llvm::Attribute::NoUnwind);
+        markArgNonNullIfTNH(call, 0);
       }
       return call;
     }
@@ -1137,6 +1150,7 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    markArgNonNullIfTNH(call, 0);
     return call;
   }
 
@@ -1179,6 +1193,12 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      if (curr->type.isNonNullableRef()) {
+        markArgNonNullIfTNH(call, 0);
+      }
+      if (descVal) {
+        markArgNonNullIfTNH(call, 1);
+      }
     }
     return call;
   }
@@ -1199,6 +1219,7 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    markArgNonNullIfTNH(call, 0);
     return call;
   }
 
@@ -1318,6 +1339,7 @@ struct Lowerer {
         testCall->addFnAttr(llvm::Attribute::WillReturn);
         testCall->addFnAttr(llvm::Attribute::NoUnwind);
       }
+      markArgNonNullIfTNH(testCall, 1);
     } else {
       testCall =
         builder.CreateCall(state.getOrCreateRefTestFunc(curr->castType), {r});
@@ -1380,6 +1402,9 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    if (curr->desc) {
+      markArgNonNullIfTNH(call, static_cast<unsigned>(args.size() - 1));
+    }
     return call;
   }
 
@@ -1404,6 +1429,7 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    markArgNonNullIfTNH(call, 0);
     if (!isAtomicOrShared && field.mutable_ == Mutable) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa,
                         state.tbaa.getStructFieldTag(ht, curr->index));
@@ -1432,6 +1458,7 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    markArgNonNullIfTNH(call, 0);
     if (!curr->isAtomic() && !ht.isShared()) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa,
                         state.tbaa.getStructFieldTag(ht, curr->index));
@@ -1540,6 +1567,7 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
     }
     if (!isAtomicOrShared && elem.mutable_ == Mutable) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
@@ -1571,6 +1599,7 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
     }
     if (!curr->isAtomic() && !ht.isShared()) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
@@ -1599,6 +1628,7 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
     }
     if (!ht.isShared() && ht.getArray().element.mutable_ == Mutable) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
@@ -1631,6 +1661,7 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
     }
     if (!ht.isShared()) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
@@ -1654,6 +1685,7 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    markArgNonNullIfTNH(call, 0);
     return call;
   }
 
@@ -1691,6 +1723,8 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
+      markArgNonNullIfTNH(call, 2);
     }
     if (!dstHT.isShared() && !srcHT.isShared() && dstHT == srcHT) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(dstHT));
@@ -1726,6 +1760,7 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
     }
     if (!ht.isShared()) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
@@ -1763,6 +1798,7 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
     }
     if (!ht.isShared()) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
@@ -1799,6 +1835,7 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
     }
     if (!ht.isShared()) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa, state.tbaa.getArrayTag(ht));
@@ -1981,6 +2018,7 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
     }
     if (!arrHT.isShared()) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa,
@@ -2008,6 +2046,7 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    markArgNonNullIfTNH(call, 0);
     return call;
   }
 
@@ -2035,6 +2074,8 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
+      markArgNonNullIfTNH(call, 1);
     }
     if (!arrHT.isShared()) {
       call->setMetadata(llvm::LLVMContext::MD_tbaa,
@@ -2064,6 +2105,8 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    markArgNonNullIfTNH(call, 0);
+    markArgNonNullIfTNH(call, 1);
     return call;
   }
 
@@ -2089,6 +2132,10 @@ struct Lowerer {
          state.options.trapsNeverHappen)) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+    }
+    if (curr->op == StringEqCompare) {
+      markArgNonNullIfTNH(call, 0);
+      markArgNonNullIfTNH(call, 1);
     }
     return call;
   }
@@ -2119,6 +2166,7 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
     }
     return call;
   }
@@ -2146,6 +2194,7 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    markArgNonNullIfTNH(call, 0);
     return call;
   }
 
@@ -2471,6 +2520,7 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    markArgNonNullIfTNH(call, 0);
     return call;
   }
 
@@ -2499,6 +2549,7 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    markArgNonNullIfTNH(call, 0);
     return call;
   }
 
@@ -2530,6 +2581,8 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
+      markArgNonNullIfTNH(call, 1);
     }
     return call;
   }
@@ -2558,6 +2611,7 @@ struct Lowerer {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
+    markArgNonNullIfTNH(call, 0);
     return call;
   }
 
@@ -2592,6 +2646,7 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
     }
     return call;
   }
@@ -2624,6 +2679,7 @@ struct Lowerer {
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
+      markArgNonNullIfTNH(call, 0);
     }
     return call;
   }
@@ -3452,7 +3508,11 @@ struct Lowerer {
     if (func->getResults().isNonNullableRef()) {
       state.llvmFunc->addRetAttr(llvm::Attribute::NonNull);
     }
+    if (!retTy->isVoidTy()) {
+      state.llvmFunc->addRetAttr(llvm::Attribute::NoUndef);
+    }
     for (Index i = 0; i < func->getNumParams(); ++i) {
+      state.llvmFunc->addParamAttr(i, llvm::Attribute::NoUndef);
       if (func->getLocalType(i).isNonNullableRef()) {
         state.llvmFunc->addParamAttr(i, llvm::Attribute::NonNull);
       }

@@ -1,5 +1,6 @@
 ;; REQUIRES: llvm-opt
 ;; RUN: wasm-opt %s --all-features --llvm -S -o - | filecheck %s
+;; RUN: wasm-opt %s --all-features --traps-never-happen --llvm -S -o - | filecheck %s --check-prefix=TNH
 ;; RUN: wasm-opt %s --all-features --fuzz-exec --llvm -o /dev/null
 
 (module
@@ -191,6 +192,39 @@
    (global.get $g_imm_pair)
    (struct.new $imm_pair (i32.const 1) (i32.const 2))
    (global.get $g_imm_pair)
+  )
+ )
+
+ ;; 14. Under --traps-never-happen, a dereferenced nullable ref marks the arg
+ ;; `nonnull noundef`, folding a dominated ref.is_null check away.
+ ;; TNH:      (func $gc-tnh-nonnull-prop (
+ ;; TNH-NOT:   ref.is_null
+ ;; TNH:       (struct.get $pair $a
+ (func $gc-tnh-nonnull-prop (export "gc_tnh_nonnull_prop") (param $s (ref null $pair)) (result i32)
+  (local $v i32)
+  (local.set $v (struct.get $pair $a (local.get $s)))
+  (if (result i32) (ref.is_null (local.get $s))
+   (then (i32.const 999))
+   (else (local.get $v))
+  )
+ )
+
+ ;; 15. Under --traps-never-happen, a guarded dereference MUST NOT be hoisted
+ ;; above its condition or eliminate a post-merge ref.is_null check.
+ ;; TNH:      (func $gc-tnh-no-speculate-guard (
+ ;; TNH:       (if
+ ;; TNH:        (local.get $1)
+ ;; TNH:        (then
+ ;; TNH:         (struct.get $pair $a
+ ;; TNH:       (ref.is_null
+ (func $gc-tnh-no-speculate-guard (export "gc_tnh_no_speculate_guard") (param $s (ref null $pair)) (param $cond i32) (result i32)
+  (local $v i32)
+  (if (local.get $cond)
+   (then (local.set $v (struct.get $pair $a (local.get $s))))
+  )
+  (if (result i32) (ref.is_null (local.get $s))
+   (then (i32.const 999))
+   (else (local.get $v))
   )
  )
 )
