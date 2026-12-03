@@ -619,7 +619,8 @@ struct LLVMState {
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.trap", &llvmMod);
     fn->addFnAttr(llvm::Attribute::NoReturn);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    // Intentionally omit NoUnwind: in Wasm, traps unwind to the host, which
+    // may subsequently observe globals/memory written before the trap.
     simpleOpaqueFuncs[key] = fn;
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::Trap;
@@ -694,7 +695,6 @@ struct LLVMState {
       toLLVMType(dstWasmTy), {toLLVMType(srcWasmTy)}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, name, &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->setMemoryEffects(llvm::MemoryEffects::none());
     simpleOpaqueFuncs[key] = fn;
@@ -722,7 +722,6 @@ struct LLVMState {
                                       llvm::Function::ExternalLinkage,
                                       "__byn.check_mem." + std::to_string(memIdx),
                                       &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->setMemoryEffects(
       llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Ref));
@@ -808,7 +807,6 @@ struct LLVMState {
       llvm::Type::getVoidTy(ctx), {dTy, sTy, nTy}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.memory_copy", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     if (!dm->shared && !sm->shared) {
       fn->addFnAttr(llvm::Attribute::NoSync);
     }
@@ -835,7 +833,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.memory_fill", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     if (!m->shared) {
       fn->addFnAttr(llvm::Attribute::NoSync);
     }
@@ -861,7 +858,6 @@ struct LLVMState {
       llvm::Type::getVoidTy(ctx), {dstTy, i32Ty, i32Ty}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.memory_init", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     if (!m->shared) {
       fn->addFnAttr(llvm::Attribute::NoSync);
     }
@@ -905,20 +901,20 @@ struct LLVMState {
       fn->addFnAttr(llvm::Attribute::NoReturn);
     }
     if (!eff || eff->suspends) {
-      if (!hasEH) {
-        fn->addFnAttr(llvm::Attribute::NoUnwind);
-      }
+      // Omit NoUnwind: unknown/suspending callees may trap or throw, and the
+      // host/caller can observe stores performed before a trap/exception.
       fn->setMemoryEffects(llvm::MemoryEffects::unknown());
       return;
     }
 
     bool mayThrow = hasEH && eff->throws_;
-    if (!mayThrow) {
+    bool mayTrap = eff->trap || canImplicitTrap;
+    bool mayExitAbnormally =
+      mayThrow || (mayTrap && !options.trapsNeverHappen);
+    if (!mayExitAbnormally) {
       fn->addFnAttr(llvm::Attribute::NoUnwind);
     }
-    bool mayTrap = eff->trap || canImplicitTrap;
-    if (!isReturnCall && !eff->mayNotReturn &&
-        (!mayTrap || options.trapsNeverHappen) && !mayThrow) {
+    if (!isReturnCall && !eff->mayNotReturn && !mayExitAbnormally) {
       fn->addFnAttr(llvm::Attribute::WillReturn);
     }
     if (!eff->hasSynchronization() && !eff->accessesSharedGlobalState()) {
@@ -1144,7 +1140,6 @@ struct LLVMState {
       toLLVMType(resultType), {toLLVMType(srcType)}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.ref_as", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->setMemoryEffects(llvm::MemoryEffects::none());
     if (resultType.isNonNullableRef()) {
@@ -1152,6 +1147,7 @@ struct LLVMState {
     }
     if (op != RefAsNonNull) {
       // any.convert_extern and extern.convert_any never trap.
+      fn->addFnAttr(llvm::Attribute::NoUnwind);
       fn->addFnAttr(llvm::Attribute::WillReturn);
       fn->addFnAttr(llvm::Attribute::Speculatable);
     }
@@ -1203,7 +1199,6 @@ struct LLVMState {
       llvm::Function::ExternalLinkage,
       signed_ ? "__byn.i31_get_s" : "__byn.i31_get_u",
       &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
@@ -1265,7 +1260,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.ref_test_desc_eq", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->addParamAttr(1, noCaptureAttr());
@@ -1299,7 +1293,6 @@ struct LLVMState {
       llvm::FunctionType::get(toLLVMType(castType), params, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.ref_cast", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     if (descType) {
       fn->addParamAttr(1, noCaptureAttr());
@@ -1332,7 +1325,6 @@ struct LLVMState {
       toLLVMType(resultType), {toLLVMType(Type(describedHT, Nullable))}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.ref_get_desc", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->addRetAttr(llvm::Attribute::NonNull);
@@ -1372,11 +1364,11 @@ struct LLVMState {
     auto* fnTy = llvm::FunctionType::get(toLLVMType(resTy), params, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.struct_new", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     if (!ht.isShared()) {
       fn->addFnAttr(llvm::Attribute::NoSync);
     }
     if (!hasDesc) {
+      fn->addFnAttr(llvm::Attribute::NoUnwind);
       fn->addFnAttr(llvm::Attribute::WillReturn);
     }
     fn->addRetAttr(llvm::Attribute::NoAlias);
@@ -1411,7 +1403,6 @@ struct LLVMState {
       toLLVMType(field.type), {toLLVMType(Type(ht, Nullable))}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.struct_get", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addParamAttr(0, noCaptureAttr());
     if (field.type.isNonNullableRef()) {
       fn->addRetAttr(llvm::Attribute::NonNull);
@@ -1458,7 +1449,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.struct_set", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addParamAttr(0, noCaptureAttr());
     bool isAtomicOrShared = order != MemoryOrder::Unordered || ht.isShared();
     if (isAtomicOrShared) {
@@ -1536,7 +1526,6 @@ struct LLVMState {
       kind == OpaqueOpKind::ArrayNewData ? "__byn.array_new_data"
                                          : "__byn.array_new_elem",
       &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     if (!ht.isShared()) {
       fn->addFnAttr(llvm::Attribute::NoSync);
     }
@@ -1601,7 +1590,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.array_get", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addParamAttr(0, noCaptureAttr());
     if (elem.type.isNonNullableRef()) {
       fn->addRetAttr(llvm::Attribute::NonNull);
@@ -1645,7 +1633,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.array_set", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addParamAttr(0, noCaptureAttr());
     bool isAtomicOrShared = order != MemoryOrder::Unordered || ht.isShared();
     if (isAtomicOrShared) {
@@ -1688,7 +1675,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.array_load", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addParamAttr(0, noCaptureAttr());
     if (ht.isShared()) {
       fn->setMemoryEffects(llvm::MemoryEffects::unknown());
@@ -1735,7 +1721,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.array_store", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addParamAttr(0, noCaptureAttr());
     if (ht.isShared()) {
       fn->setMemoryEffects(llvm::MemoryEffects::unknown());
@@ -1765,7 +1750,6 @@ struct LLVMState {
       llvm::Type::getInt32Ty(ctx), {toLLVMType(argTy)}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.array_len", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
@@ -1795,7 +1779,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.array_copy", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addParamAttr(0, noCaptureAttr());
     fn->addParamAttr(2, noCaptureAttr());
     if (destHT.isShared() || srcHT.isShared()) {
@@ -1829,7 +1812,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.array_fill", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addParamAttr(0, noCaptureAttr());
     if (ht.isShared()) {
       fn->setMemoryEffects(llvm::MemoryEffects::unknown());
@@ -1870,7 +1852,6 @@ struct LLVMState {
       kind == OpaqueOpKind::ArrayInitData ? "__byn.array_init_data"
                                           : "__byn.array_init_elem",
       &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addParamAttr(0, noCaptureAttr());
     if (ht.isShared()) {
       fn->setMemoryEffects(llvm::MemoryEffects::unknown());
@@ -1903,7 +1884,6 @@ struct LLVMState {
       toLLVMType(tbl->type), {toLLVMType(tbl->addressType)}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.table_get", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     if (tbl->type.isNonNullableRef()) {
       fn->addRetAttr(llvm::Attribute::NonNull);
@@ -1932,7 +1912,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.table_set", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     if (tbl->type.isRef()) {
       fn->addParamAttr(1, llvm::Attribute::ReadNone);
@@ -2007,7 +1986,6 @@ struct LLVMState {
       llvm::Type::getVoidTy(ctx), {idxTy, toLLVMType(tbl->type), idxTy}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.table_fill", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     if (tbl->type.isRef()) {
       fn->addParamAttr(1, llvm::Attribute::ReadNone);
@@ -2040,7 +2018,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.table_copy", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->setMemoryEffects(
       llvm::MemoryEffects(llvm::MemoryEffects::Location::Other,
@@ -2068,7 +2045,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.table_init", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     llvm::MemoryEffects me(llvm::MemoryEffects::Location::Other,
                            llvm::ModRefInfo::Mod);
@@ -2148,7 +2124,6 @@ struct LLVMState {
     auto* fnTy = llvm::FunctionType::get(toLLVMType(resTy), params, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_new", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addRetAttr(llvm::Attribute::NonNull);
     if (op == StringNewFromCodePoint) {
       fn->addFnAttr(llvm::Attribute::NoSync);
@@ -2187,7 +2162,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_measure", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
@@ -2215,7 +2189,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_encode", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addParamAttr(0, noCaptureAttr());
     fn->addParamAttr(1, noCaptureAttr());
     if (arrayHT.isShared()) {
@@ -2248,7 +2221,6 @@ struct LLVMState {
       toLLVMType(strNonNull), {toLLVMType(strNull), toLLVMType(strNull)}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_concat", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->addParamAttr(1, noCaptureAttr());
@@ -2274,12 +2246,12 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_eq", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->addParamAttr(1, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
     if (op == StringEqEqual) {
+      fn->addFnAttr(llvm::Attribute::NoUnwind);
       fn->addFnAttr(llvm::Attribute::WillReturn);
       fn->addFnAttr(llvm::Attribute::Speculatable);
       llvm::AttrBuilder ab(ctx);
@@ -2334,7 +2306,6 @@ struct LLVMState {
       i32Ty, {toLLVMType(Type(HeapType::string, Nullable)), i32Ty}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_wtf16_get", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
@@ -2362,7 +2333,6 @@ struct LLVMState {
       toLLVMType(strNonNull), {toLLVMType(strNull), i32Ty, i32Ty}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_slice_wtf", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->addRetAttr(llvm::Attribute::NonNull);
@@ -2540,7 +2510,6 @@ struct LLVMState {
       toLLVMType(Type::v128), {toLLVMType(m->addressType)}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.simd_load", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     if (m->shared) {
       fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     } else {
@@ -2581,7 +2550,6 @@ struct LLVMState {
       retTy, {toLLVMType(m->addressType), v128Ty}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.simd_lane", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     if (m->shared) {
       fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     } else {
@@ -2626,7 +2594,6 @@ struct LLVMState {
       toLLVMType(resTy), {toLLVMType(m->addressType)}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_load", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     // Omit NoSync & use unknown memory effects for shared/atomic ordering.
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
@@ -2664,7 +2631,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_store", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::SharedMemStore;
@@ -2699,7 +2665,6 @@ struct LLVMState {
       valTy, {toLLVMType(m->addressType), valTy}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_rmw", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::AtomicRMW;
@@ -2732,7 +2697,6 @@ struct LLVMState {
       valTy, {toLLVMType(m->addressType), valTy, valTy}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_cmpxchg", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::AtomicCmpxchg;
@@ -2764,7 +2728,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_wait", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::AtomicWait;
@@ -2789,7 +2752,6 @@ struct LLVMState {
       llvm::FunctionType::get(i32Ty, {toLLVMType(m->addressType), i32Ty}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.atomic_notify", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::AtomicNotify;
@@ -2857,7 +2819,6 @@ struct LLVMState {
       lvTy, {toLLVMType(Type(ht, Nullable)), lvTy}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.struct_rmw", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     if (fieldTy.isNonNullableRef()) {
       fn->addRetAttr(llvm::Attribute::NonNull);
     }
@@ -2888,7 +2849,6 @@ struct LLVMState {
       lvTy, {toLLVMType(Type(ht, Nullable)), lvTy, lvTy}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.struct_cmpxchg", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     if (fieldTy.isNonNullableRef()) {
       fn->addRetAttr(llvm::Attribute::NonNull);
     }
@@ -2921,7 +2881,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.struct_wait", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::StructWait;
@@ -2967,7 +2926,6 @@ struct LLVMState {
       llvm::FunctionType::get(i32Ty, {toLLVMType(wqTy), i32Ty}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.waitqueue_notify", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::WaitqueueNotify;
@@ -3016,7 +2974,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.array_rmw", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     if (elemTy.isNonNullableRef()) {
       fn->addRetAttr(llvm::Attribute::NonNull);
     }
@@ -3046,7 +3003,6 @@ struct LLVMState {
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.array_cmpxchg", &llvmMod);
-    fn->addFnAttr(llvm::Attribute::NoUnwind);
     if (elemTy.isNonNullableRef()) {
       fn->addRetAttr(llvm::Attribute::NonNull);
     }

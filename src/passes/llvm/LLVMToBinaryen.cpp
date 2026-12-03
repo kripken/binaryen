@@ -23,7 +23,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -44,6 +43,7 @@
 #include "ir/lubs.h"
 #include "ir/type-updating.h"
 #include "ir/utils.h"
+#include "support/insert_ordered.h"
 #include "wasm-builder.h"
 
 namespace wasm::LLVMBridge {
@@ -4100,7 +4100,7 @@ struct Lifter {
     }
 
     if (count <= 3) {
-      std::map<const llvm::BasicBlock*, std::vector<uint64_t>> byTarget;
+      InsertOrderedMap<const llvm::BasicBlock*, std::vector<uint64_t>> byTarget;
       for (size_t i = lo; i < hi; ++i) {
         byTarget[cases[i].second].push_back(cases[i].first);
       }
@@ -4146,7 +4146,7 @@ struct Lifter {
       }
       currCfg->SwitchCondition = shifted;
 
-      std::map<const llvm::BasicBlock*, std::vector<Index>> byTarget;
+      InsertOrderedMap<const llvm::BasicBlock*, std::vector<Index>> byTarget;
       for (size_t i = lo; i < hi; ++i) {
         byTarget[cases[i].second].push_back(
           static_cast<Index>(cases[i].first - minVal));

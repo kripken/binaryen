@@ -116,4 +116,24 @@
    (i32.const 0)
   )
  )
+
+ ;; A global store before a potentially-trapping instruction (like trunc_f64_u)
+ ;; MUST NOT be eliminated by DSE, because the host can catch the trap and
+ ;; observe the global's updated value (whereas two consecutive stores before
+ ;; the trap CAN be folded).
+ ;; CHECK:      (func $no-dse-across-trap
+ ;; CHECK-NOT:   (i32.const 99)
+ ;; CHECK:       (global.set $g_mut
+ ;; CHECK:        (i32.const 1)
+ ;; CHECK:       )
+ ;; CHECK:       (drop
+ ;; CHECK:        (i64.trunc_f64_u
+ ;; CHECK:       (global.set $g_mut
+ ;; CHECK:        (i32.const 2)
+ (func $no-dse-across-trap (export "no_dse_across_trap") (param $x f64)
+  (global.set $g_mut (i32.const 99))
+  (global.set $g_mut (i32.const 1))
+  (drop (i64.trunc_f64_u (local.get $x)))
+  (global.set $g_mut (i32.const 2))
+ )
 )

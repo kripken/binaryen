@@ -167,7 +167,7 @@ with tarfile.open(output_file, 'w:gz', compresslevel=1) as tar:
             tar.add(libbinaryen, arcname=f'lib/libbinaryen{suffix}')
 
             # The emsdk build also includes some more necessary files.
-            for lib in ['libc++', 'libmimalloc']:
+            for lib in ['libc++', 'libmimalloc', 'libbinaryen_llvm']:
                 # Include the main name plus any NAME.2.0 and such.
                 # TODO: Using ldd/otool would be better, to find the actual
                 #       dependencies of libbinaryen. Using glob like this will
