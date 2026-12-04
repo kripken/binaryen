@@ -25,6 +25,7 @@
 #include <bit>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "llvm/ADT/APFloat.h"
@@ -266,6 +267,9 @@ enum class OpaqueOpKind {
   ArrayCmpxchg,
   WideIntAddSub,
   WideIntMul,
+  RegionBr,
+  RegionFuncReturn,
+  RegionLocalGet,
 };
 
 struct OpaqueOpInfo {
@@ -335,6 +339,10 @@ struct TBAABuilder {
     return getAccessTag("global:" + globalName.toString());
   }
 
+  llvm::MDNode* getRegionLocalTag(Index localIdx) {
+    return getAccessTag("region_local:" + std::to_string(localIdx));
+  }
+
   llvm::MDNode* getTableTag(Name tableName) {
     return getAccessTag("table:" + tableName.toString());
   }
@@ -396,6 +404,43 @@ struct TBAABuilder {
   }
 };
 
+struct RegionOuterLabel {
+  Name name;
+  Type branchType = Type::none; // Type::none or concrete
+};
+
+// Describes a single-entry TryTable-free sub-region being optimized inside a
+// larger Wasm function (used when the whole function cannot be lowered directly
+// because it contains TryTable).
+struct RegionInfo {
+  Expression* root = nullptr;
+  Type resultType = Type::none; // Type::none, Type::unreachable, or concrete
+  // Wasm local indices passed as immutable LLVM function arguments (read-only
+  // in the region, or private live-in locals). Disjoint from globalLocals.
+  std::vector<Index> argToLocal;
+  std::unordered_map<Index, unsigned> localToArg;
+  // Locals written in the region that may be observed outside (normal exit,
+  // outer branch, enclosing loop re-entry, or enclosing TryTable catch handler).
+  // Modeled as external GlobalVariables so LLVM preserves stores before
+  // potentially-throwing calls and region exits.
+  std::unordered_set<Index> globalLocals;
+  // Subset of globalLocals that are non-defaultable and NOT structurally
+  // assigned before the region; reads use a non-speculatable opaque call so
+  // LLVM cannot hoist a local.get above its initializing local.set.
+  std::unordered_set<Index> nonSpecGlobalLocals;
+  // Locals written strictly inside the region (not in globalLocals) that need
+  // private entry allocas.
+  std::unordered_set<Index> privateLocals;
+  // Enclosing named Block/Loop labels reachable from inside the region.
+  std::vector<RegionOuterLabel> outerLabels;
+  // Unique block label for normal fallthrough exits of the lifted region.
+  Name exitLabel;
+  // Unique prefix applied to internal Relooper labels inside the lifted region.
+  std::string labelPrefix;
+  // Output produced by liftLLVMToBinaryen on success.
+  Expression* liftedExpr = nullptr;
+};
+
 struct LLVMState {
   Module* wasmModule;
   Function* wasmFunc;
@@ -404,6 +449,7 @@ struct LLVMState {
   llvm::Module& llvmMod;
   llvm::Function* llvmFunc = nullptr;
   TBAABuilder tbaa;
+  RegionInfo* region = nullptr;
 
   // Linear memories indexed 0..N-1 -> addrspace(1 + idx).
   std::vector<Memory*> memories;
@@ -414,6 +460,11 @@ struct LLVMState {
   // Wasm globals -> LLVM GlobalVariable in addrspace(9).
   std::unordered_map<Name, llvm::GlobalVariable*> globalVars;
   llvm::DenseMap<const llvm::GlobalVariable*, Name> globalVarToName;
+
+  // Region live-out / catch-live Wasm locals -> LLVM GlobalVariable in
+  // addrspace(9) (distinct from Wasm globals via regionLocalGlobals map).
+  std::unordered_map<Index, llvm::GlobalVariable*> localToRegionGlobal;
+  llvm::DenseMap<const llvm::GlobalVariable*, Index> regionLocalGlobals;
 
   // Opaque function side-table.
   llvm::DenseMap<const llvm::Function*, OpaqueOpInfo> opaqueOps;
@@ -3112,9 +3163,135 @@ struct LLVMState {
     opaqueOps[fn] = info;
     return fn;
   }
+
+  // ---- Sub-Region Boundary Opaque Ops (for TryTable Region Optimization) ----
+
+  llvm::GlobalVariable* getOrCreateRegionLocalGlobal(Index localIdx) {
+    if (auto it = localToRegionGlobal.find(localIdx);
+        it != localToRegionGlobal.end()) {
+      return it->second;
+    }
+    Type lt = wasmFunc->getLocalType(localIdx);
+    llvm::Type* ty = toLLVMType(lt);
+    assert(ty);
+    auto* gv = new llvm::GlobalVariable(llvmMod,
+                                        ty,
+                                        /*isConstant=*/false,
+                                        llvm::GlobalValue::ExternalLinkage,
+                                        /*Initializer=*/nullptr,
+                                        "__byn.rloc." + std::to_string(localIdx),
+                                        /*InsertBefore=*/nullptr,
+                                        llvm::GlobalValue::NotThreadLocal,
+                                        kGlobalAddrSpace);
+    localToRegionGlobal[localIdx] = gv;
+    regionLocalGlobals[gv] = localIdx;
+    return gv;
+  }
+
+  llvm::Function* getOrCreateRegionLocalGetFunc(Index localIdx) {
+    std::string key = "rloc_get:" + std::to_string(localIdx);
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    Type lt = wasmFunc->getLocalType(localIdx);
+    auto* fnTy = llvm::FunctionType::get(toLLVMType(lt), false);
+    auto* fn = llvm::Function::Create(
+      fnTy,
+      llvm::Function::ExternalLinkage,
+      "__byn.rloc_get." + std::to_string(localIdx),
+      &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    // Intentionally omit Speculatable: this local is non-defaultable and not
+    // structurally assigned before the region, so LLVM must not hoist reads
+    // above its initializing local.set.
+    fn->setMemoryEffects(llvm::MemoryEffects::readOnly());
+    if (lt.isNonNullableRef()) {
+      fn->addRetAttr(llvm::Attribute::NonNull);
+    }
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::RegionLocalGet;
+    info.fieldIdx = localIdx;
+    info.resultType = lt;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateRegionBrFunc(Name label, Type branchType) {
+    std::string key = "region_br:" + label.toString() + ":" +
+                      std::to_string(branchType.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    std::vector<llvm::Type*> params;
+    if (branchType.isTuple()) {
+      for (Type elem : branchType) {
+        params.push_back(toLLVMType(elem));
+      }
+    } else if (branchType.isConcrete()) {
+      params.push_back(toLLVMType(branchType));
+    }
+    auto* fnTy =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), params, false);
+    auto* fn = llvm::Function::Create(
+      fnTy,
+      llvm::Function::ExternalLinkage,
+      "__byn.region_br." + label.toString(),
+      &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoReturn);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    // ReadOnly keeps preceding stores to memory/globals/region locals live
+    // before branching out of the region.
+    fn->setMemoryEffects(llvm::MemoryEffects::readOnly());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::RegionBr;
+    info.name = label;
+    info.targetType = branchType;
+    info.resultType = Type::unreachable;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
+
+  llvm::Function* getOrCreateRegionFuncReturnFunc(Type retType) {
+    std::string key = "region_func_ret:" + std::to_string(retType.getID());
+    if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
+      return it->second;
+    }
+    std::vector<llvm::Type*> params;
+    if (retType.isTuple()) {
+      for (Type elem : retType) {
+        params.push_back(toLLVMType(elem));
+      }
+    } else if (retType.isConcrete()) {
+      params.push_back(toLLVMType(retType));
+    }
+    auto* fnTy =
+      llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), params, false);
+    auto* fn = llvm::Function::Create(
+      fnTy, llvm::Function::ExternalLinkage, "__byn.region_ret", &llvmMod);
+    fn->addFnAttr(llvm::Attribute::NoReturn);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::NoSync);
+    fn->setMemoryEffects(llvm::MemoryEffects::readOnly());
+    OpaqueOpInfo info;
+    info.kind = OpaqueOpKind::RegionFuncReturn;
+    info.targetType = retType;
+    info.resultType = Type::unreachable;
+    namedOpaqueFuncs[key] = fn;
+    opaqueOps[fn] = info;
+    return fn;
+  }
 };
 
-// Stage 1: Lower Binaryen IR for a function into LLVM IR.
+// Returns true if |expr| (and its children) uses only ops supported by the
+// LLVM bridge.
+bool canLowerExpression(const LLVMState& state, Expression* expr);
+
+// Stage 1: Lower Binaryen IR for a function (or state.region) into LLVM IR.
 bool lowerBinaryenToLLVM(LLVMState& state);
 
 // Stage 2: Run mem2reg and LLVM 22's optimization pipeline on state.llvmFunc.

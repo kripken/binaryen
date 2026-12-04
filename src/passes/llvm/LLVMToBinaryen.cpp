@@ -40,6 +40,7 @@
 #include "llvm/IR/Operator.h"
 
 #include "cfg/Relooper.h"
+#include "ir/branch-utils.h"
 #include "ir/lubs.h"
 #include "ir/type-updating.h"
 #include "ir/utils.h"
@@ -137,8 +138,9 @@ struct Lifter {
   Builder builder;
   const llvm::DataLayout& dl;
   std::vector<Type> newVars;
-  Index numParams;
+  Index localBase;
   Index synthLabelId = 0;
+  bool usedRegionExitLabel = false;
 
   // Reachable blocks in RPO order.
   std::vector<const llvm::BasicBlock*> rpoBlocks;
@@ -164,7 +166,21 @@ struct Lifter {
   Lifter(LLVMState& state)
     : state(state), builder(*state.wasmModule),
       dl(state.llvmMod.getDataLayout()),
-      numParams(state.wasmFunc->getNumParams()) {}
+      localBase(state.region ? state.wasmFunc->getNumLocals()
+                             : state.wasmFunc->getNumParams()) {}
+
+  Index argLocalIndex(const llvm::Argument* arg) const {
+    return state.region ? state.region->argToLocal.at(arg->getArgNo())
+                        : arg->getArgNo();
+  }
+
+  Type expectedResultType() const {
+    if (!state.region) {
+      return state.wasmFunc->getResults();
+    }
+    return state.region->resultType.isConcrete() ? state.region->resultType
+                                                 : Type::none;
+  }
 
   Type sanitizeLocalType(Type ty) const {
     auto feats = state.wasmModule->features;
@@ -189,16 +205,16 @@ struct Lifter {
 
   Index allocLocal(Type ty) {
     ty = sanitizeLocalType(ty);
-    Index idx = numParams + static_cast<Index>(newVars.size());
+    Index idx = localBase + static_cast<Index>(newVars.size());
     newVars.push_back(ty);
     return idx;
   }
 
   Type getLocalType(Index idx) const {
-    if (idx < numParams) {
+    if (idx < localBase) {
       return state.wasmFunc->getLocalType(idx);
     }
-    return newVars[idx - numParams];
+    return newVars[idx - localBase];
   }
 
   bool isSupportedLinearMemPtr(const llvm::Type* ty) const {
@@ -469,7 +485,8 @@ struct Lifter {
     }
     if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(v)) {
       return state.memGlobalToIdx.contains(gv) ||
-             state.globalVarToName.contains(gv);
+             state.globalVarToName.contains(gv) ||
+             state.regionLocalGlobals.contains(gv);
     }
     if (auto* cpn = llvm::dyn_cast<llvm::ConstantPointerNull>(v)) {
       return isSupportedLinearMemPtr(cpn->getType()) ||
@@ -730,11 +747,22 @@ struct Lifter {
             unsigned as = ld->getPointerAddressSpace();
             if (as == kGlobalAddrSpace) {
               auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(ptr);
-              if (!gv || !state.globalVarToName.contains(gv)) {
+              if (!gv) {
                 return false;
               }
-              auto* g = state.wasmModule->getGlobal(state.globalVarToName.at(gv));
-              if (ld->getType() != state.toLLVMType(g->type)) {
+              if (auto it = state.regionLocalGlobals.find(gv);
+                  it != state.regionLocalGlobals.end()) {
+                if (ld->getType() !=
+                    state.toLLVMType(state.wasmFunc->getLocalType(it->second))) {
+                  return false;
+                }
+              } else if (state.globalVarToName.contains(gv)) {
+                auto* g =
+                  state.wasmModule->getGlobal(state.globalVarToName.at(gv));
+                if (ld->getType() != state.toLLVMType(g->type)) {
+                  return false;
+                }
+              } else {
                 return false;
               }
             } else if (isSupportedLinearMemPtr(ptr->getType())) {
@@ -755,11 +783,23 @@ struct Lifter {
             unsigned as = st->getPointerAddressSpace();
             if (as == kGlobalAddrSpace) {
               auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(ptr);
-              if (!gv || !state.globalVarToName.contains(gv)) {
+              if (!gv) {
                 return false;
               }
-              auto* g = state.wasmModule->getGlobal(state.globalVarToName.at(gv));
-              if (st->getValueOperand()->getType() != state.toLLVMType(g->type)) {
+              if (auto it = state.regionLocalGlobals.find(gv);
+                  it != state.regionLocalGlobals.end()) {
+                if (st->getValueOperand()->getType() !=
+                    state.toLLVMType(state.wasmFunc->getLocalType(it->second))) {
+                  return false;
+                }
+              } else if (state.globalVarToName.contains(gv)) {
+                auto* g =
+                  state.wasmModule->getGlobal(state.globalVarToName.at(gv));
+                if (st->getValueOperand()->getType() !=
+                    state.toLLVMType(g->type)) {
+                  return false;
+                }
+              } else {
                 return false;
               }
             } else if (isSupportedLinearMemPtr(ptr->getType())) {
@@ -845,7 +885,7 @@ struct Lifter {
   void recoverTypes() {
     auto* F = state.llvmFunc;
     for (const auto& arg : F->args()) {
-      Type wt = state.wasmFunc->getLocalType(arg.getArgNo());
+      Type wt = state.wasmFunc->getLocalType(argLocalIndex(&arg));
       if (isSupportedRefPtr(arg.getType())) {
         recoveredTypes[&arg] = wt;
       }
@@ -880,8 +920,13 @@ struct Lifter {
           if (ld->getPointerAddressSpace() == kGlobalAddrSpace &&
               isSupportedRefPtr(ld->getType())) {
             auto* gv = llvm::cast<llvm::GlobalVariable>(ld->getPointerOperand());
-            Name gName = state.globalVarToName.at(gv);
-            setRefType(ld, state.wasmModule->getGlobal(gName)->type);
+            if (auto it = state.regionLocalGlobals.find(gv);
+                it != state.regionLocalGlobals.end()) {
+              setRefType(ld, state.wasmFunc->getLocalType(it->second));
+            } else {
+              Name gName = state.globalVarToName.at(gv);
+              setRefType(ld, state.wasmModule->getGlobal(gName)->type);
+            }
           }
           continue;
         }
@@ -1154,8 +1199,7 @@ struct Lifter {
       for (const auto& inst : *bb) {
         if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
           if (ret->getReturnValue()) {
-            if (!checkTupleSub(ret->getReturnValue(),
-                               state.wasmFunc->getResults())) {
+            if (!checkTupleSub(ret->getReturnValue(), expectedResultType())) {
               return false;
             }
           }
@@ -1164,8 +1208,15 @@ struct Lifter {
         if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
           if (st->getPointerAddressSpace() == kGlobalAddrSpace) {
             auto* gv = llvm::cast<llvm::GlobalVariable>(st->getPointerOperand());
-            auto* g = state.wasmModule->getGlobal(state.globalVarToName.at(gv));
-            if (!checkSub(st->getValueOperand(), g->type)) {
+            Type targetTy;
+            if (auto it = state.regionLocalGlobals.find(gv);
+                it != state.regionLocalGlobals.end()) {
+              targetTy = state.wasmFunc->getLocalType(it->second);
+            } else {
+              targetTy =
+                state.wasmModule->getGlobal(state.globalVarToName.at(gv))->type;
+            }
+            if (!checkSub(st->getValueOperand(), targetTy)) {
               return false;
             }
           }
@@ -1257,6 +1308,22 @@ struct Lifter {
             if (!checkSub(call->getArgOperand(0),
                           Type(HeapType(HeapType::exn).getBasic(share), Nullable))) {
               return false;
+            }
+            break;
+          }
+          case OpaqueOpKind::RegionBr:
+          case OpaqueOpKind::RegionFuncReturn: {
+            if (info.targetType.isTuple()) {
+              Index i = 0;
+              for (Type elem : info.targetType) {
+                if (!checkSub(call->getArgOperand(i++), elem)) {
+                  return false;
+                }
+              }
+            } else if (info.targetType.isConcrete()) {
+              if (!checkSub(call->getArgOperand(0), info.targetType)) {
+                return false;
+              }
             }
             break;
           }
@@ -1842,7 +1909,7 @@ struct Lifter {
       WASM_UNREACHABLE("unexpected ConstantExpr");
     }
     if (auto* arg = llvm::dyn_cast<llvm::Argument>(v)) {
-      Index idx = arg->getArgNo();
+      Index idx = argLocalIndex(arg);
       return builder.makeLocalGet(idx, state.wasmFunc->getLocalType(idx));
     }
     if (Global* g = getImmutableGlobalLoad(v)) {
@@ -2740,6 +2807,36 @@ struct Lifter {
         return builder.makeWideIntMul(info.wideIntMulOp,
                                       getVal(call->getArgOperand(0)),
                                       getVal(call->getArgOperand(1)));
+      case OpaqueOpKind::RegionBr: {
+        Expression* val = nullptr;
+        if (info.targetType.isTuple()) {
+          std::vector<Expression*> elems;
+          elems.reserve(call->arg_size());
+          for (const auto& arg : call->args()) {
+            elems.push_back(getVal(arg.get()));
+          }
+          val = builder.makeTupleMake(elems);
+        } else if (info.targetType.isConcrete()) {
+          val = getVal(call->getArgOperand(0));
+        }
+        return builder.makeBreak(info.name, val);
+      }
+      case OpaqueOpKind::RegionFuncReturn: {
+        Expression* val = nullptr;
+        if (info.targetType.isTuple()) {
+          std::vector<Expression*> elems;
+          elems.reserve(call->arg_size());
+          for (const auto& arg : call->args()) {
+            elems.push_back(getVal(arg.get()));
+          }
+          val = builder.makeTupleMake(elems);
+        } else if (info.targetType.isConcrete()) {
+          val = getVal(call->getArgOperand(0));
+        }
+        return builder.makeReturn(val);
+      }
+      case OpaqueOpKind::RegionLocalGet:
+        return builder.makeLocalGet(info.fieldIdx, info.resultType);
     }
     WASM_UNREACHABLE("unexpected opaque op kind");
   }
@@ -3366,6 +3463,11 @@ struct Lifter {
         unsigned as = ld->getPointerAddressSpace();
         if (as == kGlobalAddrSpace) {
           auto* gv = llvm::cast<llvm::GlobalVariable>(ld->getPointerOperand());
+          if (auto it = state.regionLocalGlobals.find(gv);
+              it != state.regionLocalGlobals.end()) {
+            return builder.makeLocalGet(
+              it->second, state.wasmFunc->getLocalType(it->second));
+          }
           Name gName = state.globalVarToName.at(gv);
           return builder.makeGlobalGet(gName,
                                        state.wasmModule->getGlobal(gName)->type);
@@ -3392,6 +3494,11 @@ struct Lifter {
         unsigned as = st->getPointerAddressSpace();
         if (as == kGlobalAddrSpace) {
           auto* gv = llvm::cast<llvm::GlobalVariable>(st->getPointerOperand());
+          if (auto it = state.regionLocalGlobals.find(gv);
+              it != state.regionLocalGlobals.end()) {
+            return builder.makeLocalSet(it->second,
+                                        getVal(st->getValueOperand()));
+          }
           Name gName = state.globalVarToName.at(gv);
           return builder.makeGlobalSet(gName, getVal(st->getValueOperand()));
         }
@@ -4066,7 +4173,7 @@ struct Lifter {
       } else {
         Index srcLoc;
         if (auto* arg = llvm::dyn_cast<llvm::Argument>(incoming)) {
-          srcLoc = arg->getArgNo();
+          srcLoc = argLocalIndex(arg);
         } else {
           srcLoc = valueLocals.at(incoming);
         }
@@ -4415,7 +4522,13 @@ struct Lifter {
               retVal = getVal(rv);
             }
           }
-          wasmBlk->list.push_back(builder.makeReturn(retVal));
+          if (state.region) {
+            usedRegionExitLabel = true;
+            wasmBlk->list.push_back(
+              builder.makeBreak(state.region->exitLabel, retVal));
+          } else {
+            wasmBlk->list.push_back(builder.makeReturn(retVal));
+          }
         } else if (llvm::isa<llvm::UnreachableInst>(term)) {
           wasmBlk->list.push_back(builder.makeUnreachable());
         } else if (auto* br = llvm::dyn_cast<llvm::BranchInst>(term)) {
@@ -4470,6 +4583,56 @@ struct Lifter {
     Index labelHelper = allocLocal(Type::i32);
     CFG::RelooperBuilder relooperBuilder(*state.wasmModule, labelHelper);
     Expression* newBody = relooper.Render(relooperBuilder);
+
+    if (state.region) {
+      // Prefix Relooper/switch internal labels so they cannot collide with
+      // outer labels or sibling regions in the same function.
+      std::unordered_set<Name> reservedNames;
+      reservedNames.insert(state.region->exitLabel);
+      for (const auto& ol : state.region->outerLabels) {
+        reservedNames.insert(ol.name);
+      }
+      struct LabelPrefixer
+        : public PostWalker<LabelPrefixer,
+                            UnifiedExpressionVisitor<LabelPrefixer>> {
+        const std::string& prefix;
+        const std::unordered_set<Name>& reserved;
+        LabelPrefixer(const std::string& prefix,
+                      const std::unordered_set<Name>& reserved)
+          : prefix(prefix), reserved(reserved) {}
+        void visitExpression(Expression* curr) {
+          auto rename = [&](Name& name) {
+            if (name.is() && !reserved.contains(name)) {
+              name = Name(prefix + name.toString());
+            }
+          };
+          BranchUtils::operateOnScopeNameDefs(curr, rename);
+          BranchUtils::operateOnScopeNameUses(curr, rename);
+        }
+      } prefixer(state.region->labelPrefix, reservedNames);
+      prefixer.walk(newBody);
+
+      Type regRes = state.region->resultType;
+      if (usedRegionExitLabel) {
+        if (regRes.isConcrete() && newBody->type == Type::none) {
+          newBody = relooperBuilder.makeSequence(
+            newBody, relooperBuilder.makeUnreachable());
+        }
+        newBody = builder.makeBlock(
+          state.region->exitLabel,
+          {newBody},
+          regRes.isConcrete() ? regRes : Type::none);
+      } else if (regRes != Type::none && newBody->type == Type::none) {
+        newBody = relooperBuilder.makeSequence(
+          newBody, relooperBuilder.makeUnreachable());
+      }
+
+      auto* func = state.wasmFunc;
+      func->vars.insert(func->vars.end(), newVars.begin(), newVars.end());
+      state.region->liftedExpr = newBody;
+      return true;
+    }
+
     if (state.wasmFunc->getResults() != Type::none &&
         newBody->type == Type::none) {
       newBody =
@@ -4482,7 +4645,7 @@ struct Lifter {
 
     std::unordered_map<Index, Name> keptNames;
     std::unordered_map<Name, Index> keptIndices;
-    for (Index i = 0; i < numParams; ++i) {
+    for (Index i = 0; i < localBase; ++i) {
       if (auto it = func->localNames.find(i); it != func->localNames.end()) {
         keptNames[i] = it->second;
         keptIndices[it->second] = i;

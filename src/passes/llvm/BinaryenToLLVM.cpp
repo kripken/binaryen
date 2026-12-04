@@ -2955,6 +2955,22 @@ struct Lowerer {
     if (isTerminated()) {
       return nullptr;
     }
+    if (state.region) {
+      Type retTy = state.wasmFunc->getResults();
+      std::vector<llvm::Value*> args;
+      if (retTy.isTuple()) {
+        assert(val);
+        args.reserve(retTy.size());
+        for (Index i = 0; i < retTy.size(); ++i) {
+          args.push_back(builder.CreateExtractValue(val, i));
+        }
+      } else if (val) {
+        args.push_back(val);
+      }
+      builder.CreateCall(state.getOrCreateRegionFuncReturnFunc(retTy), args);
+      builder.CreateUnreachable();
+      return nullptr;
+    }
     if (val) {
       builder.CreateRet(val);
     } else {
@@ -2964,6 +2980,27 @@ struct Lowerer {
   }
 
   llvm::Value* emitLocalGet(LocalGet* curr) {
+    if (state.region) {
+      Index idx = curr->index;
+      if (state.region->globalLocals.contains(idx)) {
+        if (state.region->nonSpecGlobalLocals.contains(idx)) {
+          return builder.CreateCall(state.getOrCreateRegionLocalGetFunc(idx));
+        }
+        Type lt = localWasmTypes[idx];
+        auto* gv = state.getOrCreateRegionLocalGlobal(idx);
+        auto* ld = builder.CreateLoad(state.toLLVMType(lt), gv);
+        ld->setMetadata(llvm::LLVMContext::MD_tbaa,
+                        state.tbaa.getRegionLocalTag(idx));
+        if (lt.isNonNullableRef()) {
+          ld->setMetadata(llvm::LLVMContext::MD_nonnull,
+                          llvm::MDNode::get(state.ctx, {}));
+        }
+        return ld;
+      }
+      if (!state.region->privateLocals.contains(idx)) {
+        return state.llvmFunc->getArg(state.region->localToArg.at(idx));
+      }
+    }
     return loadSlots(localAllocas[curr->index], localWasmTypes[curr->index]);
   }
 
@@ -2971,6 +3008,13 @@ struct Lowerer {
     llvm::Value* val = emit(curr->value);
     if (isTerminated()) {
       return nullptr;
+    }
+    if (state.region && state.region->globalLocals.contains(curr->index)) {
+      auto* gv = state.getOrCreateRegionLocalGlobal(curr->index);
+      auto* st = builder.CreateStore(val, gv);
+      st->setMetadata(llvm::LLVMContext::MD_tbaa,
+                      state.tbaa.getRegionLocalTag(curr->index));
+      return curr->isTee() ? val : nullptr;
     }
     storeSlots(builder, localAllocas[curr->index], val);
     return curr->isTee() ? val : nullptr;
@@ -3512,30 +3556,48 @@ struct Lowerer {
     state.llvmMod.setDataLayout(state.buildDataLayout());
 
     auto* func = state.wasmFunc;
-    llvm::Type* retTy = state.toLLVMType(func->getResults());
+    auto* reg = state.region;
+    Type retWasmTy = reg
+                       ? (reg->resultType.isConcrete() ? reg->resultType
+                                                       : Type::none)
+                       : func->getResults();
+    llvm::Type* retTy = state.toLLVMType(retWasmTy);
+
     std::vector<llvm::Type*> paramTys;
-    paramTys.reserve(func->getNumParams());
-    for (Index i = 0; i < func->getNumParams(); ++i) {
-      paramTys.push_back(state.toLLVMType(func->getLocalType(i)));
+    if (reg) {
+      paramTys.reserve(reg->argToLocal.size());
+      for (Index locIdx : reg->argToLocal) {
+        paramTys.push_back(state.toLLVMType(func->getLocalType(locIdx)));
+      }
+    } else {
+      paramTys.reserve(func->getNumParams());
+      for (Index i = 0; i < func->getNumParams(); ++i) {
+        paramTys.push_back(state.toLLVMType(func->getLocalType(i)));
+      }
     }
+
+    std::string fnName =
+      reg ? (func->name.toString() + "." + reg->labelPrefix)
+          : func->name.toString();
     auto* fnTy = llvm::FunctionType::get(retTy, paramTys, false);
     state.llvmFunc = llvm::Function::Create(
-      fnTy, llvm::Function::ExternalLinkage, func->name.toString(), &state.llvmMod);
+      fnTy, llvm::Function::ExternalLinkage, fnName, &state.llvmMod);
     // Do NOT add mustprogress: Wasm infinite loops are well-defined.
     state.llvmFunc->addFnAttr("no-builtins");
     state.llvmFunc->addFnAttr("instcombine-no-verify-fixpoint");
     if (!state.options.lowMemoryUnused) {
       state.llvmFunc->addFnAttr(llvm::Attribute::NullPointerIsValid);
     }
-    if (func->getResults().isNonNullableRef()) {
+    if (retWasmTy.isNonNullableRef()) {
       state.llvmFunc->addRetAttr(llvm::Attribute::NonNull);
     }
     if (!retTy->isVoidTy()) {
       state.llvmFunc->addRetAttr(llvm::Attribute::NoUndef);
     }
-    for (Index i = 0; i < func->getNumParams(); ++i) {
+    for (unsigned i = 0; i < paramTys.size(); ++i) {
+      Index locIdx = reg ? reg->argToLocal[i] : i;
       state.llvmFunc->addParamAttr(i, llvm::Attribute::NoUndef);
-      if (func->getLocalType(i).isNonNullableRef()) {
+      if (func->getLocalType(locIdx).isNonNullableRef()) {
         state.llvmFunc->addParamAttr(i, llvm::Attribute::NonNull);
       }
     }
@@ -3547,8 +3609,11 @@ struct Lowerer {
     localAllocas.resize(numLocals);
     localWasmTypes.resize(numLocals);
     for (Index i = 0; i < numLocals; ++i) {
-      Type lt = func->getLocalType(i);
-      localWasmTypes[i] = lt;
+      localWasmTypes[i] = func->getLocalType(i);
+    }
+
+    auto createLocalSlots = [&](Index i) {
+      Type lt = localWasmTypes[i];
       if (lt.isTuple()) {
         for (Index j = 0; j < lt.size(); ++j) {
           localAllocas[i].push_back(builder.CreateAlloca(
@@ -3560,12 +3625,10 @@ struct Lowerer {
         localAllocas[i].push_back(builder.CreateAlloca(
           state.toLLVMType(lt), nullptr, "loc" + std::to_string(i)));
       }
-    }
-    for (Index i = 0; i < numLocals; ++i) {
+    };
+    auto initDefaultLocal = [&](Index i) {
       Type lt = localWasmTypes[i];
-      if (func->isParam(i)) {
-        storeSlots(builder, localAllocas[i], state.llvmFunc->getArg(i));
-      } else if (lt.isTuple()) {
+      if (lt.isTuple()) {
         for (Index j = 0; j < lt.size(); ++j) {
           if (lt[j].isDefaultable()) {
             builder.CreateStore(
@@ -3577,16 +3640,83 @@ struct Lowerer {
         builder.CreateStore(llvm::Constant::getNullValue(state.toLLVMType(lt)),
                             localAllocas[i][0]);
       }
+    };
+
+    if (reg) {
+      for (Index i : reg->privateLocals) {
+        createLocalSlots(i);
+      }
+      for (Index i : reg->privateLocals) {
+        if (auto it = reg->localToArg.find(i); it != reg->localToArg.end()) {
+          storeSlots(builder, localAllocas[i], state.llvmFunc->getArg(it->second));
+        } else {
+          initDefaultLocal(i);
+        }
+      }
+    } else {
+      for (Index i = 0; i < numLocals; ++i) {
+        createLocalSlots(i);
+      }
+      for (Index i = 0; i < numLocals; ++i) {
+        if (func->isParam(i)) {
+          storeSlots(builder, localAllocas[i], state.llvmFunc->getArg(i));
+        } else {
+          initDefaultLocal(i);
+        }
+      }
     }
 
-    llvm::Value* bodyVal = emit(func->body);
+    struct OuterExit {
+      Name name;
+      llvm::BasicBlock* exitBB;
+      SlotList slots;
+      Type branchType;
+    };
+    std::vector<OuterExit> outerExits;
+    if (reg) {
+      outerExits.reserve(reg->outerLabels.size());
+      for (const auto& ol : reg->outerLabels) {
+        auto* exitBB = llvm::BasicBlock::Create(
+          state.ctx, "outer." + ol.name.toString(), state.llvmFunc);
+        SlotList slots = createSlots(ol.branchType);
+        labels[ol.name] = LabelTarget{exitBB, slots, ol.branchType, false};
+        outerExits.push_back(OuterExit{ol.name, exitBB, slots, ol.branchType});
+      }
+    }
+
+    llvm::Value* bodyVal = emit(reg ? reg->root : func->body);
     if (!isTerminated()) {
-      if (func->getResults() == Type::none) {
+      if (reg && reg->resultType == Type::unreachable) {
+        emitTrap();
+      } else if (retWasmTy == Type::none) {
         builder.CreateRetVoid();
       } else {
         assert(bodyVal);
         builder.CreateRet(bodyVal);
       }
+    }
+
+    for (const auto& oe : outerExits) {
+      if (oe.exitBB->hasNPredecessors(0)) {
+        oe.exitBB->eraseFromParent();
+        continue;
+      }
+      oe.exitBB->moveAfter(&state.llvmFunc->back());
+      builder.SetInsertPoint(oe.exitBB);
+      std::vector<llvm::Value*> args;
+      if (oe.branchType.isTuple()) {
+        args.reserve(oe.branchType.size());
+        for (Index j = 0; j < oe.branchType.size(); ++j) {
+          args.push_back(builder.CreateLoad(
+            state.toLLVMType(oe.branchType[j]), oe.slots[j]));
+        }
+      } else if (oe.branchType.isConcrete()) {
+        args.push_back(
+          builder.CreateLoad(state.toLLVMType(oe.branchType), oe.slots[0]));
+      }
+      builder.CreateCall(state.getOrCreateRegionBrFunc(oe.name, oe.branchType),
+                         args);
+      builder.CreateUnreachable();
     }
 
 #ifndef NDEBUG
@@ -3600,7 +3730,24 @@ struct Lowerer {
 
 } // namespace
 
+bool canLowerExpression(const LLVMState& state, Expression* expr) {
+  if (!expr) {
+    return false;
+  }
+  SupportScanner scanner(state);
+  scanner.walk(expr);
+  return scanner.supported;
+}
+
 bool lowerBinaryenToLLVM(LLVMState& state) {
+  if (state.region) {
+    if (!canLowerExpression(state, state.region->root)) {
+      return false;
+    }
+    Lowerer lowerer(state);
+    lowerer.run();
+    return true;
+  }
   if (!canLowerFunction(state)) {
     return false;
   }

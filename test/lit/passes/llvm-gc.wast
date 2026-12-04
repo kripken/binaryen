@@ -131,7 +131,8 @@
   (i32.add (local.get $n) (table.size $tbl))
  )
 
- ;; 11. try_table function is cleanly skipped (body left untouched).
+ ;; 11. Small try_table function is cleanly preserved (see llvm-try-table.wast
+ ;;     for TryTable region optimization tests).
  ;; CHECK:      (func $skip-try-table (
  ;; CHECK:       (try_table
  (func $skip-try-table (export "skip_try_table") (param $x i32) (result i32)
