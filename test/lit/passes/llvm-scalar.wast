@@ -168,4 +168,35 @@
   )
   (i64.const 0)
  )
+
+ ;; LLVM canonicalizes (select 0 -1 cond) into `sext i1 !cond to i32`: lift to
+ ;; (i32.sub 0 ...) instead of two shifts (shl 31 / shr_s 31).
+ ;; CHECK:      (func $sext-i1-mask (param $0 i32) (param $1 i32) (result i32)
+ ;; CHECK-NOT:   i32.shl
+ ;; CHECK-NOT:   i32.shr_s
+ ;; CHECK:       (i32.sub
+ ;; CHECK-NEXT:   (i32.const 0)
+ (func $sext-i1-mask (export "sext_i1_mask") (param $a i32) (param $b i32) (result i32)
+  (select
+   (i32.const 0)
+   (i32.const -1)
+   (i32.eq (local.get $a) (local.get $b))
+  )
+ )
+
+ ;; LLVM canonicalizes NaN checks into `fcmp uno/ord x, 0.0`: lift directly to
+ ;; a single `f64.ne x x` / `f64.eq x x` without comparing 0.0 to 0.0.
+ ;; CHECK:      (func $fcmp-uno-const (param $0 f64) (result i32)
+ ;; CHECK-NOT:   i32.or
+ ;; CHECK-NEXT:  (f64.ne
+ ;; CHECK-NEXT:   (local.get $0)
+ ;; CHECK-NEXT:   (local.get $0)
+ ;; CHECK-NEXT:  )
+ ;; CHECK-NEXT: )
+ (func $fcmp-uno-const (export "fcmp_uno_const") (param $x f64) (result i32)
+  (if (result i32) (f64.ne (local.get $x) (local.get $x))
+   (then (i32.const 1))
+   (else (f64.ne (local.get $x) (local.get $x)))
+  )
+ )
 )

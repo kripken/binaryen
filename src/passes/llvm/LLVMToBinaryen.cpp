@@ -1542,6 +1542,10 @@ struct Lifter {
     }
     bool hasSignExt = state.wasmModule->features.hasSignExt();
     if (width <= 32) {
+      if (width == 1) {
+        return builder.makeBinary(
+          SubInt32, builder.makeConst(Literal(int32_t(0))), expr);
+      }
       if (width == 8 && hasSignExt) {
         return builder.makeUnary(ExtendS8Int32, expr);
       }
@@ -2132,13 +2136,17 @@ struct Lifter {
 
   // ---- Lower a Single LLVM Instruction to a Binaryen Expression ----
 
-  Expression* lowerFCmp(llvm::CmpInst::Predicate pred,
-                        Expression* l,
-                        Expression* r,
-                        bool is64,
-                        Block* outBlock) {
+  Expression* lowerFCmp(const llvm::FCmpInst* fcmp, Block* outBlock) {
+    llvm::CmpInst::Predicate pred = fcmp->getPredicate();
+    const llvm::Value* lv = fcmp->getOperand(0);
+    const llvm::Value* rv = fcmp->getOperand(1);
+    bool is64 = lv->getType()->isDoubleTy();
     auto mk = [&](BinaryOp f32op, BinaryOp f64op, Expression* a, Expression* b) {
       return builder.makeBinary(is64 ? f64op : f32op, a, b);
+    };
+    auto isNonNaNConst = [](const llvm::Value* v) {
+      auto* cfp = llvm::dyn_cast<llvm::ConstantFP>(v);
+      return cfp && !cfp->isNaN();
     };
     Type ft = is64 ? Type::f64 : Type::f32;
     switch (pred) {
@@ -2146,6 +2154,36 @@ struct Lifter {
         return builder.makeConst(Literal(int32_t(0)));
       case llvm::CmpInst::FCMP_TRUE:
         return builder.makeConst(Literal(int32_t(1)));
+      case llvm::CmpInst::FCMP_ORD:
+      case llvm::CmpInst::FCMP_UNO: {
+        bool isUno = pred == llvm::CmpInst::FCMP_UNO;
+        BinaryOp op32 = isUno ? NeFloat32 : EqFloat32;
+        BinaryOp op64 = isUno ? NeFloat64 : EqFloat64;
+        auto selfCmp = [&](const llvm::Value* v) {
+          Index loc = materialize(getVal(v), ft, outBlock);
+          return mk(op32,
+                    op64,
+                    builder.makeLocalGet(loc, ft),
+                    builder.makeLocalGet(loc, ft));
+        };
+        if (lv == rv || isNonNaNConst(rv)) {
+          if (isNonNaNConst(lv)) {
+            return builder.makeConst(Literal(int32_t(isUno ? 0 : 1)));
+          }
+          return selfCmp(lv);
+        }
+        if (isNonNaNConst(lv)) {
+          return selfCmp(rv);
+        }
+        return builder.makeBinary(
+          isUno ? OrInt32 : AndInt32, selfCmp(lv), selfCmp(rv));
+      }
+      default:
+        break;
+    }
+    Expression* l = getVal(lv);
+    Expression* r = getVal(rv);
+    switch (pred) {
       case llvm::CmpInst::FCMP_OEQ:
         return mk(EqFloat32, EqFloat64, l, r);
       case llvm::CmpInst::FCMP_UNE:
@@ -2166,22 +2204,6 @@ struct Lifter {
         return builder.makeUnary(EqZInt32, mk(LeFloat32, LeFloat64, l, r));
       case llvm::CmpInst::FCMP_UGE:
         return builder.makeUnary(EqZInt32, mk(LtFloat32, LtFloat64, l, r));
-      case llvm::CmpInst::FCMP_ORD: {
-        Index ll = materialize(l, ft, outBlock);
-        Index rl = materialize(r, ft, outBlock);
-        return builder.makeBinary(
-          AndInt32,
-          mk(EqFloat32, EqFloat64, builder.makeLocalGet(ll, ft), builder.makeLocalGet(ll, ft)),
-          mk(EqFloat32, EqFloat64, builder.makeLocalGet(rl, ft), builder.makeLocalGet(rl, ft)));
-      }
-      case llvm::CmpInst::FCMP_UNO: {
-        Index ll = materialize(l, ft, outBlock);
-        Index rl = materialize(r, ft, outBlock);
-        return builder.makeBinary(
-          OrInt32,
-          mk(NeFloat32, NeFloat64, builder.makeLocalGet(ll, ft), builder.makeLocalGet(ll, ft)),
-          mk(NeFloat32, NeFloat64, builder.makeLocalGet(rl, ft), builder.makeLocalGet(rl, ft)));
-      }
       case llvm::CmpInst::FCMP_ONE: {
         Index ll = materialize(l, ft, outBlock);
         Index rl = materialize(r, ft, outBlock);
@@ -3785,13 +3807,7 @@ struct Lifter {
         return builder.makeBinary(op, l, r);
       }
       case llvm::Instruction::FCmp: {
-        auto* fcmp = llvm::cast<llvm::FCmpInst>(&inst);
-        bool is64 = fcmp->getOperand(0)->getType()->isDoubleTy();
-        return lowerFCmp(fcmp->getPredicate(),
-                         getVal(fcmp->getOperand(0)),
-                         getVal(fcmp->getOperand(1)),
-                         is64,
-                         outBlock);
+        return lowerFCmp(llvm::cast<llvm::FCmpInst>(&inst), outBlock);
       }
       case llvm::Instruction::Select: {
         const llvm::Value* tv = inst.getOperand(1);
