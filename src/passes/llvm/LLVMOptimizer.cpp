@@ -48,6 +48,7 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/Scalar/JumpThreading.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 
 namespace wasm::LLVMBridge {
@@ -127,6 +128,9 @@ std::string getDefaultPipeline(const PassOptions& options,
   // Curated middle-end pipeline tuned for Wasm:
   //  * Always uses no-switch-to-lookup so LLVM never fabricates constant
   //    lookup-table arrays in linear memory.
+  //  * Uses byn-jump-threading (BBDupThreshold=1) instead of default
+  //    jump-threading (BBDupThreshold=6) so empty/single-compare merge blocks
+  //    still thread without cloning opaque calls or tangling CFGs for Relooper.
   //  * Skips LoopVectorize / SLPVectorize in Phase 1 (opt-in later).
   //  * Respects shrinkLevel for loop unrolling.
   //  * Ends with unreachableblockelim so Relooper never sees dead blocks.
@@ -142,7 +146,7 @@ std::string getDefaultPipeline(const PassOptions& options,
     "simplifycfg<no-switch-to-lookup>,"
     "sroa,"
     "early-cse<memssa>,"
-    "jump-threading,"
+    "byn-jump-threading,"
     "correlated-propagation,"
     "simplifycfg<no-switch-to-lookup>,"
     "instcombine<no-verify-fixpoint>,"
@@ -162,7 +166,7 @@ std::string getDefaultPipeline(const PassOptions& options,
     "sccp,"
     "bdce,"
     "instcombine<no-verify-fixpoint>,"
-    "jump-threading,"
+    "byn-jump-threading,"
     "correlated-propagation,"
     "adce,";
   if (features.hasBulkMemory()) {
@@ -986,6 +990,19 @@ bool optimizeLLVMFunction(LLVMState& state,
   }
 
   // Step 2: Run the curated optimization pipeline.
+  pb.registerPipelineParsingCallback(
+    [](llvm::StringRef name,
+       llvm::FunctionPassManager& fpm,
+       llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
+      if (name == "byn-jump-threading") {
+        // Allow threading across empty/PHI-only blocks or a single cheap
+        // condition instruction (such as `icmp ne %phi, 0` from Wasm branches),
+        // without duplicating opaque calls or multi-instruction blocks.
+        fpm.addPass(llvm::JumpThreadingPass(/*BBDupThreshold=*/1));
+        return true;
+      }
+      return false;
+    });
   llvm::FunctionPassManager optFPM;
   std::string pipeline =
     getDefaultPipeline(state.options, state.wasmModule->features);

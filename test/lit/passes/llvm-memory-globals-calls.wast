@@ -136,4 +136,88 @@
   (drop (i64.trunc_f64_u (local.get $x)))
   (global.set $g_mut (i32.const 2))
  )
+
+ (func $bump_global (param $d i32) (result i32)
+  (global.set $g_mut (i32.add (global.get $g_mut) (local.get $d)))
+  (global.get $g_mut)
+ )
+
+ ;; Jump-threading with BBDupThreshold=1 still threads correlated branches
+ ;; through an empty/single-compare merge block, folding constants into each arm.
+ ;; CHECK:      (func $jump-thread-correlated (param $0 i32) (result i32)
+ ;; CHECK-NEXT:  (if (result i32)
+ ;; CHECK-NEXT:   (local.get $0)
+ ;; CHECK-NEXT:   (then
+ ;; CHECK-NEXT:    (drop
+ ;; CHECK-NEXT:     (call $bump_global
+ ;; CHECK-NEXT:      (i32.const 1)
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:    (call $bump_global
+ ;; CHECK-NEXT:     (i32.const 10)
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:   )
+ ;; CHECK-NEXT:   (else
+ ;; CHECK-NEXT:    (drop
+ ;; CHECK-NEXT:     (call $bump_global
+ ;; CHECK-NEXT:      (i32.const 2)
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:    (i32.add
+ ;; CHECK-NEXT:     (call $bump_global
+ ;; CHECK-NEXT:      (i32.const 20)
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:     (i32.const 1)
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:   )
+ ;; CHECK-NEXT:  )
+ ;; CHECK-NEXT: )
+ (func $jump-thread-correlated (export "jump_thread_correlated") (param $c i32) (result i32)
+  (local $flag i32)
+  (local $val i32)
+  (if (local.get $c)
+   (then
+    (drop (call $bump_global (i32.const 1)))
+    (local.set $flag (i32.const 1))
+    (local.set $val (i32.const 10))
+   )
+   (else
+    (drop (call $bump_global (i32.const 2)))
+    (local.set $flag (i32.const 0))
+    (local.set $val (i32.const 20))
+   )
+  )
+  (if (result i32) (local.get $flag)
+   (then (call $bump_global (local.get $val)))
+   (else (i32.add (call $bump_global (local.get $val)) (i32.const 1)))
+  )
+ )
+
+ ;; Jump-threading with BBDupThreshold=1 must NOT duplicate a call in a merge
+ ;; block into both predecessors.
+ ;; CHECK:      (func $jump-thread-no-dup-call
+ ;; CHECK:       (i32.const 3)
+ ;; CHECK-NOT:   (i32.const 3)
+ ;; CHECK:       (i32.const 10)
+ (func $jump-thread-no-dup-call (export "jump_thread_no_dup_call") (param $c i32) (result i32)
+  (local $flag i32)
+  (if (local.get $c)
+   (then
+    (global.set $g_mut (i32.const 1))
+    (local.set $flag (i32.const 1))
+   )
+   (else
+    (drop (call $bump_global (i32.const 2)))
+    (local.set $flag (i32.const 0))
+   )
+  )
+  (drop (call $bump_global (i32.const 3)))
+  (if (result i32) (local.get $flag)
+   (then (call $bump_global (i32.const 10)))
+   (else
+    (global.set $g_mut (i32.const 20))
+    (i32.const 0)
+   )
+  )
+ )
 )
