@@ -5,7 +5,9 @@
 
 (module
  (type $pair (sub (struct (field $a (mut i32)) (field $b (mut i32)))))
+ (type $sub_pair (sub $pair (struct (field $a (mut i32)) (field $b (mut i32)) (field $c i32))))
  (type $imm_pair (struct (field $x i32) (field $y i32)))
+ (type $packed (struct (field $b (mut i8)) (field $h i16)))
  (type $arr_i32 (array (mut i32)))
  (type $arr_imm (array (ref $imm_pair)))
  (memory $mem 1 10)
@@ -286,5 +288,139 @@
    (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
   )
   (local.get $sum)
+ )
+
+ ;; 19. WasmGCOptPass: struct.new -> struct.get forwarding (both mutable and
+ ;; immutable fields) + dead struct.new elimination!
+ ;; CHECK:      (func $gc-opt-struct-new-fwd (
+ ;; CHECK-NOT:   struct.new
+ ;; CHECK-NOT:   struct.get
+ ;; CHECK:       (i32.or
+ ;; CHECK-NEXT:   (i32.shl
+ (func $gc-opt-struct-new-fwd (export "gc_opt_struct_new_fwd") (param $x i32) (result i32)
+  (local $s (ref $sub_pair))
+  (local.set $s (struct.new $sub_pair (local.get $x) (i32.const 7) (i32.add (local.get $x) (i32.const 1))))
+  (i32.add
+   (struct.get $sub_pair $a (local.get $s))
+   (struct.get $sub_pair $c (local.get $s))
+  )
+ )
+
+ ;; 20. WasmGCOptPass: struct.new_default -> struct.get folds to 0 and drops
+ ;; the dead allocation.
+ ;; CHECK:      (func $gc-opt-struct-new-default (
+ ;; CHECK-NOT:   struct.new
+ ;; CHECK-NOT:   struct.get
+ ;; CHECK:       (i32.const 0)
+ (func $gc-opt-struct-new-default (export "gc_opt_struct_new_default") (result i32)
+  (local $s (ref $pair))
+  (local.set $s (struct.new_default $pair))
+  (i32.add
+   (struct.get $pair $a (local.get $s))
+   (struct.get $pair $b (local.get $s))
+  )
+ )
+
+ ;; 21. WasmGCOptPass: packed i8/i16 struct.new -> struct.get_s / struct.get_u
+ ;; preserves sign- and zero-extension semantics.
+ ;; CHECK:      (func $gc-opt-packed-fwd (
+ ;; CHECK-NOT:   struct.new
+ ;; CHECK-NOT:   struct.get
+ ;; CHECK:       (i32.const 65534)
+ (func $gc-opt-packed-fwd (export "gc_opt_packed_fwd") (result i32)
+  (local $s (ref $packed))
+  (local.set $s (struct.new $packed (i32.const 255) (i32.const -1)))
+  ;; struct.get_s i8(255) = -1, struct.get_u i16(-1) = 65535 -> sum = 65534
+  (i32.add
+   (struct.get_s $packed $b (local.get $s))
+   (struct.get_u $packed $h (local.get $s))
+  )
+ )
+
+ ;; 22. WasmGCOptPass: struct.set -> dominated struct.get forwarding (even
+ ;; across a struct.set on a different field and after struct.new).
+ ;; CHECK:      (func $gc-opt-struct-set-fwd (
+ ;; CHECK-NOT:   struct.get
+ ;; CHECK:       (struct.set $pair $a
+ ;; CHECK:       (struct.set $pair $b
+ ;; CHECK:       (i32.add
+ (func $gc-opt-struct-set-fwd (export "gc_opt_struct_set_fwd") (param $s (ref $pair)) (param $v i32) (result i32)
+  (struct.set $pair $a (local.get $s) (local.get $v))
+  (struct.set $pair $b (local.get $s) (i32.const 5))
+  (i32.add (struct.get $pair $a (local.get $s)) (struct.get $pair $b (local.get $s)))
+ )
+
+ ;; 23. WasmGCOptPass negative test: mutable struct.new before a loop mutated on
+ ;; the backedge MUST NOT fold to the initial value.
+ ;; CHECK:      (func $gc-opt-no-fwd-loop-clobber (
+ ;; CHECK:       (loop
+ ;; CHECK:        (struct.get $pair $a
+ ;; CHECK:        (struct.set $pair $a
+ (func $gc-opt-no-fwd-loop-clobber (export "gc_opt_no_fwd_loop_clobber") (param $n i32) (result i32)
+  (local $s (ref $pair))
+  (local $sum i32)
+  (local $i i32)
+  (local.set $s (struct.new $pair (i32.const 1) (i32.const 0)))
+  (loop $lp
+   (local.set $sum (i32.add (local.get $sum) (struct.get $pair $a (local.get $s))))
+   (struct.set $pair $a (local.get $s) (i32.add (local.get $i) (i32.const 10)))
+   (local.set $i (i32.add (local.get $i) (i32.const 1)))
+   (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
+  )
+  (local.get $sum)
+ )
+
+ ;; 24. WasmGCOptPass: immutable field of escaping struct.new STILL forwards
+ ;; across an unknown mutating call, while mutable field does NOT.
+ (func $mutate_pair (param $p (ref $pair))
+  (struct.set $pair $a (local.get $p) (i32.const 42))
+ )
+ ;; CHECK:      (func $gc-opt-imm-across-call (
+ ;; CHECK:       (call $mutate_pair
+ ;; CHECK:       (struct.get $sub_pair $a
+ ;; CHECK-NOT:   (struct.get $sub_pair $c
+ (func $gc-opt-imm-across-call (export "gc_opt_imm_across_call") (param $x i32) (result i32)
+  (local $s (ref $sub_pair))
+  (local.set $s (struct.new $sub_pair (i32.const 1) (i32.const 2) (local.get $x)))
+  (call $mutate_pair (local.get $s))
+  (i32.add
+   (struct.get $sub_pair $a (local.get $s))
+   (struct.get $sub_pair $c (local.get $s))
+  )
+ )
+
+ ;; 25. WasmGCOptPass: array.len on array.new / array.new_fixed folds to length
+ ;; and removes dead allocations.
+ ;; CHECK:      (func $gc-opt-array-len (
+ ;; CHECK-NOT:   array.new
+ ;; CHECK-NOT:   array.len
+ ;; CHECK:       (i32.add
+ ;; CHECK:        (i32.const 3)
+ (func $gc-opt-array-len (export "gc_opt_array_len") (param $n i32) (result i32)
+  (i32.add
+   (array.len (array.new $arr_i32 (i32.const 9) (local.get $n)))
+   (array.len (array.new_fixed $arr_i32 3 (i32.const 1) (i32.const 2) (i32.const 3)))
+  )
+ )
+
+ ;; 26. WasmGCOptPass: exact ref.test and ref.cast on struct.new and ref.null.
+ ;; CHECK:      (func $gc-opt-exact-test-cast (
+ ;; CHECK-NOT:   ref.test
+ ;; CHECK-NOT:   ref.cast
+ ;; CHECK-NOT:   struct.new
+ ;; CHECK:       (i32.const 102)
+ (func $gc-opt-exact-test-cast (export "gc_opt_exact_test_cast") (result i32)
+  (local $a anyref)
+  (local.set $a (struct.new $sub_pair (i32.const 100) (i32.const 0) (i32.const 0)))
+  (i32.add
+   (i32.add
+    (ref.test (ref $pair) (local.get $a))
+    (ref.test (ref $imm_pair) (local.get $a))
+   )
+   (i32.add
+    (ref.test (ref null $pair) (ref.null none))
+    (struct.get $pair $a (ref.cast (ref $pair) (local.get $a)))
+   )
+  )
  )
 )

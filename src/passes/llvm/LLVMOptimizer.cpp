@@ -26,18 +26,22 @@
 #include <string>
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/MemorySSA.h"
+#include "llvm/Analysis/MemorySSAUpdater.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
@@ -142,10 +146,12 @@ std::string getDefaultPipeline(const PassOptions& options,
     loopPasses += ",loop-idiom";
   }
 
+  std::string gcOpt = features.hasGC() ? "byn-gc-opt," : "";
   std::string pipeline =
     "simplifycfg<no-switch-to-lookup>,"
     "sroa,"
-    "early-cse<memssa>,"
+    "early-cse<memssa>," +
+    gcOpt +
     "byn-jump-threading,"
     "correlated-propagation,"
     "simplifycfg<no-switch-to-lookup>,"
@@ -161,7 +167,8 @@ std::string getDefaultPipeline(const PassOptions& options,
     "loop(" +
     loopPasses +
     "),"
-    "sroa,"
+    "sroa," +
+    gcOpt +
     "gvn,"
     "sccp,"
     "bdce,"
@@ -180,6 +187,299 @@ std::string getDefaultPipeline(const PassOptions& options,
     "unreachableblockelim";
   return pipeline;
 }
+
+// Lightweight WasmGC value-forwarding and allocation-folding pass.
+// Because WasmGC operations are modeled as opaque @__byn.* calls, standard LLVM
+// passes cannot forward values through struct.new/struct.set/array.new or fold
+// exact ref.test/ref.cast. Doing this inside LLVM lets InstCombine, GVN, SCCP,
+// LICM, and ADCE cascade on the revealed values.
+class WasmGCOptPass : public llvm::PassInfoMixin<WasmGCOptPass> {
+  const LLVMState& state;
+
+  const OpaqueOpInfo* getOpaqueInfo(const llvm::Value* v) const {
+    auto* call = llvm::dyn_cast<llvm::CallInst>(v);
+    if (!call) {
+      return nullptr;
+    }
+    auto* callee = call->getCalledFunction();
+    if (!callee) {
+      return nullptr;
+    }
+    auto it = state.opaqueOps.find(callee);
+    return it != state.opaqueOps.end() ? &it->second : nullptr;
+  }
+
+  static bool isExactNonNullAlloc(OpaqueOpKind kind) {
+    return kind == OpaqueOpKind::StructNew || kind == OpaqueOpKind::ArrayNew ||
+           kind == OpaqueOpKind::ArrayNewData ||
+           kind == OpaqueOpKind::ArrayNewElem ||
+           kind == OpaqueOpKind::ArrayNewFixed || kind == OpaqueOpKind::RefI31;
+  }
+
+  static bool isNonNullProducer(OpaqueOpKind kind) {
+    return isExactNonNullAlloc(kind) || kind == OpaqueOpKind::RefFunc ||
+           kind == OpaqueOpKind::StringConst;
+  }
+
+  static bool isRemovableAlloc(const OpaqueOpInfo& info) {
+    return (info.kind == OpaqueOpKind::StructNew && !info.hasDesc) ||
+           info.kind == OpaqueOpKind::ArrayNew ||
+           info.kind == OpaqueOpKind::ArrayNewFixed;
+  }
+
+  static bool clobberPrecedesDef(const llvm::MemorySSA& MSSA,
+                                 const llvm::DominatorTree& DT,
+                                 const llvm::MemoryAccess* clobber,
+                                 const llvm::Instruction* defInst) {
+    if (!clobber || MSSA.isLiveOnEntryDef(clobber)) {
+      return true;
+    }
+    if (auto* mp = llvm::dyn_cast<llvm::MemoryPhi>(clobber)) {
+      return mp->getBlock() == defInst->getParent() ||
+             DT.properlyDominates(mp->getBlock(), defInst->getParent());
+    }
+    if (auto* md = llvm::dyn_cast<llvm::MemoryDef>(clobber)) {
+      const llvm::Instruction* ci = md->getMemoryInst();
+      if (!ci) {
+        return false;
+      }
+      if (ci == defInst) {
+        return true;
+      }
+      if (ci->getParent() == defInst->getParent()) {
+        return ci->comesBefore(defInst);
+      }
+      return DT.properlyDominates(ci->getParent(), defInst->getParent());
+    }
+    return false;
+  }
+
+  static llvm::Value* castPackedFieldValue(llvm::Instruction* insertBefore,
+                                           llvm::Value* val,
+                                           const Field& field,
+                                           bool signed_) {
+    if (field.packedType == Field::NotPacked) {
+      return val;
+    }
+    unsigned bits = field.packedType == Field::i8 ? 8 : 16;
+    llvm::IRBuilder<> builder(insertBefore);
+    llvm::Value* tr = builder.CreateTrunc(val, builder.getIntNTy(bits));
+    return signed_ ? builder.CreateSExt(tr, builder.getInt32Ty())
+                   : builder.CreateZExt(tr, builder.getInt32Ty());
+  }
+
+public:
+  explicit WasmGCOptPass(const LLVMState& state) : state(state) {}
+
+  llvm::PreservedAnalyses run(llvm::Function& F,
+                              llvm::FunctionAnalysisManager& FAM) {
+    if (!state.wasmModule->features.hasGC() || state.opaqueOps.empty()) {
+      return llvm::PreservedAnalyses::all();
+    }
+
+    auto& DT = FAM.getResult<llvm::DominatorTreeAnalysis>(F);
+    auto& MSSA = FAM.getResult<llvm::MemorySSAAnalysis>(F).getMSSA();
+    llvm::MemorySSAUpdater MSSAU(&MSSA);
+    auto* i32Ty = llvm::Type::getInt32Ty(F.getContext());
+    bool changed = false;
+
+    for (auto* node : llvm::depth_first(DT.getRootNode())) {
+      llvm::BasicBlock* bb = node->getBlock();
+      for (auto it = bb->begin(), end = bb->end(); it != end;) {
+        llvm::Instruction& inst = *it++;
+        auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (!call) {
+          continue;
+        }
+        const OpaqueOpInfo* info = getOpaqueInfo(call);
+        if (!info) {
+          continue;
+        }
+
+        llvm::Value* replacement = nullptr;
+
+        switch (info->kind) {
+          case OpaqueOpKind::StructGet: {
+            if (info->order != MemoryOrder::Unordered ||
+                info->heapType.isShared()) {
+              break;
+            }
+            llvm::Value* ptr = call->getArgOperand(0);
+            const Field& getField =
+              info->heapType.getStruct().fields[info->fieldIdx];
+
+            // 1) struct.get(struct.new(...), k) -> field k (always for
+            // immutable fields; for mutable fields when MSSA proves no
+            // intervening clobber).
+            if (const OpaqueOpInfo* srcInfo = getOpaqueInfo(ptr);
+                srcInfo && srcInfo->kind == OpaqueOpKind::StructNew &&
+                !srcInfo->heapType.isShared() &&
+                info->fieldIdx < srcInfo->heapType.getStruct().fields.size() &&
+                HeapType::isSubType(srcInfo->heapType, info->heapType)) {
+              auto* allocCall = llvm::cast<llvm::CallInst>(ptr);
+              const Field& allocField =
+                srcInfo->heapType.getStruct().fields[info->fieldIdx];
+              bool safe = allocField.mutable_ == Immutable;
+              if (!safe) {
+                if (auto* getMA = MSSA.getMemoryAccess(call)) {
+                  auto* clobber =
+                    MSSA.getWalker()->getClobberingMemoryAccess(getMA);
+                  safe = clobberPrecedesDef(MSSA, DT, clobber, allocCall);
+                }
+              }
+              if (safe) {
+                llvm::Value* raw =
+                  srcInfo->isWithDefault
+                    ? static_cast<llvm::Value*>(
+                        llvm::Constant::getNullValue(call->getType()))
+                    : allocCall->getArgOperand(info->fieldIdx);
+                if (raw->getType() == call->getType()) {
+                  replacement =
+                    srcInfo->isWithDefault
+                      ? raw
+                      : castPackedFieldValue(
+                          call, raw, allocField, info->signed_);
+                }
+              }
+              if (replacement) {
+                break;
+              }
+            }
+
+            // 2) struct.set(p, k, v) -> dominated struct.get(p, k) when the
+            // immediate MSSA clobber is that struct.set.
+            if (getField.mutable_ == Mutable) {
+              if (auto* getMA = MSSA.getMemoryAccess(call)) {
+                auto* clobber =
+                  MSSA.getWalker()->getClobberingMemoryAccess(getMA);
+                if (auto* md = llvm::dyn_cast_or_null<llvm::MemoryDef>(clobber)) {
+                  if (auto* setCall =
+                        llvm::dyn_cast_or_null<llvm::CallInst>(
+                          md->getMemoryInst())) {
+                    const OpaqueOpInfo* setInfo = getOpaqueInfo(setCall);
+                    if (setInfo && setInfo->kind == OpaqueOpKind::StructSet &&
+                        setInfo->order == MemoryOrder::Unordered &&
+                        !setInfo->heapType.isShared() &&
+                        setInfo->fieldIdx == info->fieldIdx &&
+                        (HeapType::isSubType(setInfo->heapType,
+                                             info->heapType) ||
+                         HeapType::isSubType(info->heapType,
+                                             setInfo->heapType)) &&
+                        setCall->getArgOperand(0) == ptr &&
+                        DT.dominates(setCall, call) &&
+                        setCall->getArgOperand(1)->getType() ==
+                          call->getType()) {
+                      replacement = castPackedFieldValue(
+                        call, setCall->getArgOperand(1), getField, info->signed_);
+                    }
+                  }
+                }
+              }
+            }
+            break;
+          }
+          case OpaqueOpKind::ArrayLen: {
+            llvm::Value* ptr = call->getArgOperand(0);
+            if (const OpaqueOpInfo* srcInfo = getOpaqueInfo(ptr)) {
+              auto* allocCall = llvm::cast<llvm::CallInst>(ptr);
+              if (srcInfo->kind == OpaqueOpKind::ArrayNew) {
+                replacement =
+                  allocCall->getArgOperand(srcInfo->isWithDefault ? 0 : 1);
+              } else if (srcInfo->kind == OpaqueOpKind::ArrayNewFixed) {
+                replacement = llvm::ConstantInt::get(i32Ty, srcInfo->fieldIdx);
+              } else if (srcInfo->kind == OpaqueOpKind::ArrayNewData ||
+                         srcInfo->kind == OpaqueOpKind::ArrayNewElem) {
+                replacement = allocCall->getArgOperand(1);
+              }
+            }
+            break;
+          }
+          case OpaqueOpKind::RefTest: {
+            if (info->hasDesc) {
+              break;
+            }
+            llvm::Value* arg = call->getArgOperand(0);
+            if (llvm::isa<llvm::ConstantPointerNull>(arg)) {
+              replacement = llvm::ConstantInt::get(
+                i32Ty, info->targetType.isNullableRef() ? 1 : 0);
+            } else if (const OpaqueOpInfo* srcInfo = getOpaqueInfo(arg);
+                       srcInfo && isExactNonNullAlloc(srcInfo->kind)) {
+              bool match =
+                Type::isSubType(srcInfo->resultType, info->targetType);
+              replacement = llvm::ConstantInt::get(i32Ty, match ? 1 : 0);
+            }
+            break;
+          }
+          case OpaqueOpKind::RefCast: {
+            if (info->hasDesc) {
+              break;
+            }
+            llvm::Value* arg = call->getArgOperand(0);
+            if (llvm::isa<llvm::ConstantPointerNull>(arg) &&
+                info->targetType.isNullableRef()) {
+              replacement = arg;
+            } else if (const OpaqueOpInfo* srcInfo = getOpaqueInfo(arg);
+                       srcInfo && isExactNonNullAlloc(srcInfo->kind) &&
+                       Type::isSubType(srcInfo->resultType, info->targetType)) {
+              replacement = arg;
+            }
+            break;
+          }
+          case OpaqueOpKind::RefAs: {
+            if (info->refAsOp == RefAsNonNull) {
+              llvm::Value* arg = call->getArgOperand(0);
+              if (const OpaqueOpInfo* srcInfo = getOpaqueInfo(arg);
+                  srcInfo && isNonNullProducer(srcInfo->kind)) {
+                replacement = arg;
+              }
+            }
+            break;
+          }
+          default:
+            break;
+        }
+
+        if (replacement) {
+          call->replaceAllUsesWith(replacement);
+          MSSAU.removeMemoryAccess(call);
+          call->eraseFromParent();
+          changed = true;
+        }
+      }
+    }
+
+    // Clean up non-trapping GC allocations that became dead after forwarding.
+    // Iterate until fixpoint so nested dead allocations also vanish.
+    bool erasedAny = true;
+    while (erasedAny) {
+      erasedAny = false;
+      for (llvm::BasicBlock& bb : F) {
+        for (auto it = bb.begin(), end = bb.end(); it != end;) {
+          llvm::Instruction& inst = *it++;
+          auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+          if (!call || !call->use_empty()) {
+            continue;
+          }
+          if (const OpaqueOpInfo* info = getOpaqueInfo(call);
+              info && isRemovableAlloc(*info)) {
+            MSSAU.removeMemoryAccess(call);
+            call->eraseFromParent();
+            erasedAny = true;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    if (!changed) {
+      return llvm::PreservedAnalyses::all();
+    }
+    auto pa = llvm::PreservedAnalyses::none();
+    pa.preserveSet<llvm::CFGAnalyses>();
+    pa.preserve<llvm::MemorySSAAnalysis>();
+    return pa;
+  }
+};
 
 // Returns true if every reachable cycle in |F| is a reducible natural loop
 // with a provably finite backedge-taken count in ScalarEvolution.
@@ -991,14 +1291,18 @@ bool optimizeLLVMFunction(LLVMState& state,
 
   // Step 2: Run the curated optimization pipeline.
   pb.registerPipelineParsingCallback(
-    [](llvm::StringRef name,
-       llvm::FunctionPassManager& fpm,
-       llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
+    [&state](llvm::StringRef name,
+             llvm::FunctionPassManager& fpm,
+             llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
       if (name == "byn-jump-threading") {
         // Allow threading across empty/PHI-only blocks or a single cheap
         // condition instruction (such as `icmp ne %phi, 0` from Wasm branches),
         // without duplicating opaque calls or multi-instruction blocks.
         fpm.addPass(llvm::JumpThreadingPass(/*BBDupThreshold=*/1));
+        return true;
+      }
+      if (name == "byn-gc-opt") {
+        fpm.addPass(WasmGCOptPass(state));
         return true;
       }
       return false;
