@@ -1186,9 +1186,12 @@ struct LLVMState {
     return fn;
   }
 
-  llvm::Function* getOrCreateI31GetFunc(bool signed_, Shareability share) {
+  llvm::Function* getOrCreateI31GetFunc(bool signed_,
+                                        Shareability share,
+                                        bool speculatableNonNull = false) {
     std::string key = "i31_get:" + std::to_string(signed_ ? 1 : 0) + ":" +
-                      std::to_string(share == Shared ? 1 : 0);
+                      std::to_string(share == Shared ? 1 : 0) + ":" +
+                      std::to_string(speculatableNonNull ? 1 : 0);
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
@@ -1203,6 +1206,11 @@ struct LLVMState {
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
+    if (speculatableNonNull) {
+      fn->addFnAttr(llvm::Attribute::Speculatable);
+      fn->addFnAttr(llvm::Attribute::WillReturn);
+      fn->addFnAttr(llvm::Attribute::NoUnwind);
+    }
     llvm::AttrBuilder ab(ctx);
     if (signed_) {
       ab.addRangeAttr(llvm::ConstantRange(llvm::APInt(32, uint32_t(-(1 << 30))),
@@ -1316,9 +1324,11 @@ struct LLVMState {
   }
 
   llvm::Function* getOrCreateRefGetDescFunc(HeapType describedHT,
-                                            Type resultType) {
+                                            Type resultType,
+                                            bool speculatableNonNull = false) {
     std::string key = "ref_get_desc:" + std::to_string(describedHT.getID()) +
-                      ":" + std::to_string(resultType.getID());
+                      ":" + std::to_string(resultType.getID()) + ":" +
+                      std::to_string(speculatableNonNull ? 1 : 0);
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
@@ -1330,6 +1340,11 @@ struct LLVMState {
     fn->addParamAttr(0, noCaptureAttr());
     fn->addRetAttr(llvm::Attribute::NonNull);
     fn->setMemoryEffects(llvm::MemoryEffects::none());
+    if (speculatableNonNull) {
+      fn->addFnAttr(llvm::Attribute::Speculatable);
+      fn->addFnAttr(llvm::Attribute::WillReturn);
+      fn->addFnAttr(llvm::Attribute::NoUnwind);
+    }
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::RefGetDesc;
     info.heapType = describedHT;
@@ -1391,15 +1406,20 @@ struct LLVMState {
   llvm::Function* getOrCreateStructGetFunc(HeapType ht,
                                            Index fieldIdx,
                                            bool signed_,
-                                           MemoryOrder order) {
+                                           MemoryOrder order,
+                                           bool speculatableNonNull = false) {
+    const Field& field = ht.getStruct().fields[fieldIdx];
+    bool isAtomicOrShared = order != MemoryOrder::Unordered || ht.isShared();
+    bool canSpeculate =
+      speculatableNonNull && !isAtomicOrShared && field.mutable_ == Immutable;
     std::string key = "struct_get:" + std::to_string(ht.getID()) + ":" +
                       std::to_string(fieldIdx) + ":" +
                       std::to_string(signed_ ? 1 : 0) + ":" +
-                      std::to_string(static_cast<int>(order));
+                      std::to_string(static_cast<int>(order)) + ":" +
+                      std::to_string(canSpeculate ? 1 : 0);
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
-    const Field& field = ht.getStruct().fields[fieldIdx];
     auto* fnTy = llvm::FunctionType::get(
       toLLVMType(field.type), {toLLVMType(Type(ht, Nullable))}, false);
     auto* fn = llvm::Function::Create(
@@ -1410,13 +1430,17 @@ struct LLVMState {
     }
     addPackedRangeAttr(fn, field.packedType, signed_);
 
-    bool isAtomicOrShared = order != MemoryOrder::Unordered || ht.isShared();
     if (isAtomicOrShared) {
       fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     } else {
       fn->addFnAttr(llvm::Attribute::NoSync);
       if (field.mutable_ == Immutable) {
         fn->setMemoryEffects(llvm::MemoryEffects::none());
+        if (canSpeculate) {
+          fn->addFnAttr(llvm::Attribute::Speculatable);
+          fn->addFnAttr(llvm::Attribute::WillReturn);
+          fn->addFnAttr(llvm::Attribute::NoUnwind);
+        }
       } else {
         fn->addParamAttr(0, llvm::Attribute::ReadOnly);
         fn->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
@@ -1741,8 +1765,10 @@ struct LLVMState {
     return fn;
   }
 
-  llvm::Function* getOrCreateArrayLenFunc(Shareability share) {
-    std::string key = "array_len:" + std::to_string(share == Shared ? 1 : 0);
+  llvm::Function* getOrCreateArrayLenFunc(Shareability share,
+                                          bool speculatableNonNull = false) {
+    std::string key = "array_len:" + std::to_string(share == Shared ? 1 : 0) +
+                      ":" + std::to_string(speculatableNonNull ? 1 : 0);
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
@@ -1754,6 +1780,11 @@ struct LLVMState {
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
+    if (speculatableNonNull) {
+      fn->addFnAttr(llvm::Attribute::Speculatable);
+      fn->addFnAttr(llvm::Attribute::WillReturn);
+      fn->addFnAttr(llvm::Attribute::NoUnwind);
+    }
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::ArrayLen;
     info.share = share;
@@ -2152,8 +2183,10 @@ struct LLVMState {
     return fn;
   }
 
-  llvm::Function* getOrCreateStringMeasureFunc(StringMeasureOp op) {
-    std::string key = "string_measure:" + std::to_string(static_cast<int>(op));
+  llvm::Function* getOrCreateStringMeasureFunc(StringMeasureOp op,
+                                               bool speculatableNonNull = false) {
+    std::string key = "string_measure:" + std::to_string(static_cast<int>(op)) +
+                      ":" + std::to_string(speculatableNonNull ? 1 : 0);
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
@@ -2166,6 +2199,11 @@ struct LLVMState {
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addParamAttr(0, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
+    if (speculatableNonNull) {
+      fn->addFnAttr(llvm::Attribute::Speculatable);
+      fn->addFnAttr(llvm::Attribute::WillReturn);
+      fn->addFnAttr(llvm::Attribute::NoUnwind);
+    }
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::StringMeasure;
     info.stringMeasureOp = op;
@@ -2235,8 +2273,11 @@ struct LLVMState {
     return fn;
   }
 
-  llvm::Function* getOrCreateStringEqFunc(StringEqOp op) {
-    std::string key = "string_eq:" + std::to_string(static_cast<int>(op));
+  llvm::Function* getOrCreateStringEqFunc(StringEqOp op,
+                                          bool speculatableNonNull = false) {
+    bool canSpeculate = op == StringEqEqual || speculatableNonNull;
+    std::string key = "string_eq:" + std::to_string(static_cast<int>(op)) +
+                      ":" + std::to_string(canSpeculate ? 1 : 0);
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
@@ -2251,10 +2292,12 @@ struct LLVMState {
     fn->addParamAttr(0, noCaptureAttr());
     fn->addParamAttr(1, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
-    if (op == StringEqEqual) {
+    if (canSpeculate) {
       fn->addFnAttr(llvm::Attribute::NoUnwind);
       fn->addFnAttr(llvm::Attribute::WillReturn);
       fn->addFnAttr(llvm::Attribute::Speculatable);
+    }
+    if (op == StringEqEqual) {
       llvm::AttrBuilder ab(ctx);
       ab.addRangeAttr(
         llvm::ConstantRange(llvm::APInt(32, 0), llvm::APInt(32, 2)));

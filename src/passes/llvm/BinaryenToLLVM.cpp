@@ -435,6 +435,14 @@ struct Lowerer {
     }
   }
 
+  // Statically non-nullable, memory-none GC reads cannot trap (even without
+  // --traps-never-happen) and can be marked speculatable on their declaration
+  // so LICM can hoist them out of conditional loop bodies. Skip when shrinking
+  // to avoid extra preheader locals.
+  bool canSpeculateNonNull(Type refType) const {
+    return state.options.shrinkLevel == 0 && refType.isNonNullableRef();
+  }
+
   void emitTrap() {
     if (state.options.trapsNeverHappen) {
       builder.CreateUnreachable();
@@ -1144,7 +1152,8 @@ struct Lowerer {
     }
     auto* call = builder.CreateCall(
       state.getOrCreateI31GetFunc(curr->signed_,
-                                  curr->i31->type.getHeapType().getShared()),
+                                  curr->i31->type.getHeapType().getShared(),
+                                  canSpeculateNonNull(curr->i31->type)),
       {v});
     if (curr->i31->type.isNonNullableRef() || state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
@@ -1213,7 +1222,9 @@ struct Lowerer {
       return nullptr;
     }
     auto* call = builder.CreateCall(
-      state.getOrCreateRefGetDescFunc(curr->ref->type.getHeapType(), curr->type),
+      state.getOrCreateRefGetDescFunc(curr->ref->type.getHeapType(),
+                                      curr->type,
+                                      canSpeculateNonNull(curr->ref->type)),
       {v});
     if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
@@ -1419,8 +1430,12 @@ struct Lowerer {
     }
     HeapType ht = curr->ref->type.getHeapType();
     const Field& field = ht.getStruct().fields[curr->index];
-    auto* fn =
-      state.getOrCreateStructGetFunc(ht, curr->index, curr->signed_, curr->order);
+    auto* fn = state.getOrCreateStructGetFunc(
+      ht,
+      curr->index,
+      curr->signed_,
+      curr->order,
+      canSpeculateNonNull(curr->ref->type));
     auto* call = builder.CreateCall(fn, {r});
     bool nonTrapping =
       curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen;
@@ -1679,7 +1694,8 @@ struct Lowerer {
       return nullptr;
     }
     auto* call = builder.CreateCall(
-      state.getOrCreateArrayLenFunc(curr->ref->type.getHeapType().getShared()),
+      state.getOrCreateArrayLenFunc(curr->ref->type.getHeapType().getShared(),
+                                    canSpeculateNonNull(curr->ref->type)),
       {r});
     if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
@@ -2040,8 +2056,10 @@ struct Lowerer {
       emitTrap();
       return nullptr;
     }
-    auto* call =
-      builder.CreateCall(state.getOrCreateStringMeasureFunc(curr->op), {r});
+    auto* call = builder.CreateCall(
+      state.getOrCreateStringMeasureFunc(curr->op,
+                                         canSpeculateNonNull(curr->ref->type)),
+      {r});
     if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
@@ -2124,8 +2142,12 @@ struct Lowerer {
       emitTrap();
       return nullptr;
     }
-    auto* call =
-      builder.CreateCall(state.getOrCreateStringEqFunc(curr->op), {l, r});
+    auto* call = builder.CreateCall(
+      state.getOrCreateStringEqFunc(
+        curr->op,
+        curr->op == StringEqCompare && canSpeculateNonNull(curr->left->type) &&
+          canSpeculateNonNull(curr->right->type)),
+      {l, r});
     if (curr->op == StringEqCompare &&
         ((curr->left->type.isNonNullableRef() &&
           curr->right->type.isNonNullableRef()) ||

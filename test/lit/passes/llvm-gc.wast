@@ -227,4 +227,64 @@
    (else (local.get $v))
   )
  )
+
+ ;; 16. Statically non-nullable immutable struct.get is speculatable (even
+ ;; without --traps-never-happen), letting LICM hoist it out of a conditional
+ ;; inside a loop and collapse the loop entirely.
+ ;; CHECK:      (func $gc-speculate-imm-struct-get (
+ ;; CHECK-NOT:   (loop
+ ;; CHECK:       (i32.mul
+ ;; CHECK:       (struct.get $imm_pair $x
+ (func $gc-speculate-imm-struct-get (export "gc_speculate_imm_struct_get") (param $s (ref $imm_pair)) (param $n i32) (param $c i32) (result i32)
+  (local $i i32)
+  (local $sum i32)
+  (loop $lp
+   (if (local.get $c)
+    (then (local.set $sum (i32.add (local.get $sum) (struct.get $imm_pair $x (local.get $s)))))
+   )
+   (local.set $i (i32.add (local.get $i) (i32.const 1)))
+   (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
+  )
+  (local.get $sum)
+ )
+
+ ;; 17. Statically non-nullable array.len is speculatable and hoists out of a
+ ;; conditional inside a loop.
+ ;; CHECK:      (func $gc-speculate-array-len (
+ ;; CHECK-NOT:   (loop
+ ;; CHECK:       (i32.mul
+ ;; CHECK:       (array.len
+ (func $gc-speculate-array-len (export "gc_speculate_array_len") (param $a (ref $arr_i32)) (param $n i32) (param $c i32) (result i32)
+  (local $i i32)
+  (local $sum i32)
+  (loop $lp
+   (if (local.get $c)
+    (then (local.set $sum (i32.add (local.get $sum) (array.len (local.get $a)))))
+   )
+   (local.set $i (i32.add (local.get $i) (i32.const 1)))
+   (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
+  )
+  (local.get $sum)
+ )
+
+ ;; 18. Nullable immutable struct.get must NOT be marked speculatable (even
+ ;; under --traps-never-happen), so it stays guarded inside the loop.
+ ;; CHECK:      (func $gc-no-speculate-nullable-imm (
+ ;; CHECK:       (loop
+ ;; CHECK:        (struct.get $imm_pair $x
+ ;; TNH:        (func $gc-no-speculate-nullable-imm (
+ ;; TNH:         (loop
+ ;; TNH:          (struct.get $imm_pair $x
+ (func $gc-no-speculate-nullable-imm (export "gc_no_speculate_nullable_imm") (param $s (ref null $imm_pair)) (param $n i32) (param $c i32) (result i32)
+  (local $i i32)
+  (local $sum i32)
+  (loop $lp
+   (if (local.get $c)
+    (then (local.set $sum (i32.add (local.get $sum) (struct.get $imm_pair $x (local.get $s)))))
+   )
+   (local.set $i (i32.add (local.get $i) (i32.const 1)))
+   (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
+  )
+  (local.get $sum)
+ )
 )
