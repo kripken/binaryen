@@ -135,6 +135,13 @@ std::string getDefaultPipeline(const PassOptions& options,
   //  * Uses byn-jump-threading (BBDupThreshold=1) instead of default
   //    jump-threading (BBDupThreshold=6) so empty/single-compare merge blocks
   //    still thread without cloning opaque calls or tangling CFGs for Relooper.
+  //  * Deliberately omits loop-rotate: rotating top-tested loops duplicates
+  //    loop-header conditions (e.g. virtual `call_ref` iterator checks,
+  //    `array.len`, `struct.get`), inflating Wasm code size without clear
+  //    runtime wins — Wasm VMs (such as V8 Turboshaft's LoopPeeling) can peel
+  //    or rotate hot loops at JIT time without download-size overhead for cold
+  //    code. By contrast, LICM and GVN are kept because Binaryen has
+  //    whole-program GlobalEffects and --traps-never-happen that VMs lack.
   //  * Skips LoopVectorize / SLPVectorize in Phase 1 (opt-in later).
   //  * Respects shrinkLevel for loop unrolling.
   //  * Ends with unreachableblockelim so Relooper never sees dead blocks.
@@ -160,7 +167,7 @@ std::string getDefaultPipeline(const PassOptions& options,
     "reassociate,"
     "constraint-elimination,"
     "loop-mssa(loop-instsimplify,loop-simplifycfg,"
-    "licm<no-allowspeculation>,loop-rotate,licm<allowspeculation>,"
+    "licm<allowspeculation>,"
     "simple-loop-unswitch),"
     "simplifycfg<no-switch-to-lookup>,"
     "instcombine<no-verify-fixpoint>,"
