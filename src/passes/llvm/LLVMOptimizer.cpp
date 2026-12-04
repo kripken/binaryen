@@ -200,6 +200,19 @@ std::string getDefaultPipeline(const PassOptions& options,
 // passes cannot forward values through struct.new/struct.set/array.new or fold
 // exact ref.test/ref.cast. Doing this inside LLVM lets InstCombine, GVN, SCCP,
 // LICM, and ADCE cascade on the revealed values.
+//
+// This pass is deliberately kept minimal. More elaborate GC optimizations were
+// prototyped and omitted because their measured benefit on real WasmGC binaries
+// (after Binaryen -O3) was very small relative to their complexity:
+//  * Cross-branch / loop MemoryPhi forwarding for struct.get: adds substantial
+//    dominance/cycle/packed-field complexity, produces no measurable runtime
+//    gain in V8, and tends to grow Wasm code size by introducing PHI copies on
+//    predecessor edges when the struct escapes and its struct.sets remain.
+//  * ArrayGet forwarding (array.new / array.new_fixed / array.set -> array.get)
+//    and GC dead-store / write-only-allocation elimination: Binaryen's own GC
+//    passes (e.g. Heap2Local, MultiHeap2Local, HeapStoreOptimization) already
+//    handle most non-escaping allocations and init overwrites, leaving very
+//    small post--O3 gains (<0.05% code size, within noise at runtime).
 class WasmGCOptPass : public llvm::PassInfoMixin<WasmGCOptPass> {
   const LLVMState& state;
 
