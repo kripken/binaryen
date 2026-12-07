@@ -169,6 +169,19 @@ struct Lifter {
   std::unordered_set<const llvm::BranchInst*> invertedBranches;
   std::unordered_set<const llvm::ICmpInst*> invertedBranchICmps;
   std::unordered_set<const llvm::ICmpInst*> deferredBranchICmps;
+  // Early in-place IV updates for single-backedge loop-header scalar PHIs:
+  // maps `%step` -> `%phi`, `%phi` -> `$old` local, and per-header emission
+  // order. Updating `$phi` at the top of `header` (`$old = $phi; $phi = step`)
+  // eliminates the backedge copy and keeps Binaryen's SimplifyLocals from
+  // sinking `i + 1` past trapping `array.get` bounds checks (which otherwise
+  // breaks V8 TurboFan's loop-unrolling IV folding).
+  std::unordered_set<const llvm::PHINode*> earlyIVPhis;
+  std::unordered_map<const llvm::Instruction*, const llvm::PHINode*>
+    earlyIVByStep;
+  std::unordered_map<const llvm::BasicBlock*,
+                     std::vector<const llvm::Instruction*>>
+    earlyIVOrderByHeader;
+  std::unordered_map<const llvm::PHINode*, Index> earlyIVPhiToOldLocal;
 
   Lifter(LLVMState& state)
     : state(state), builder(*state.wasmModule),
@@ -1819,6 +1832,22 @@ struct Lifter {
     return (g && !g->mutable_ && !g->type.isTuple()) ? g : nullptr;
   }
 
+  Index getReadLocal(const llvm::Value* v) const {
+    if (auto* arg = llvm::dyn_cast<llvm::Argument>(v)) {
+      return argLocalIndex(arg);
+    }
+    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+      if (auto it = earlyIVPhiToOldLocal.find(phi);
+          it != earlyIVPhiToOldLocal.end()) {
+        return it->second;
+      }
+    }
+    if (auto it = valueLocals.find(v); it != valueLocals.end()) {
+      return it->second;
+    }
+    return kNoLocal;
+  }
+
   Expression* getVal(const llvm::Value* v) {
     if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
       unsigned width = ci->getBitWidth();
@@ -1930,7 +1959,8 @@ struct Lifter {
         return expr;
       }
     }
-    Index loc = valueLocals.at(v);
+    Index loc = getReadLocal(v);
+    assert(loc != kNoLocal);
     return builder.makeLocalGet(loc, getLocalType(loc));
   }
 
@@ -4023,6 +4053,9 @@ struct Lifter {
 
   void computeInlinedInsts(const llvm::BasicBlock* bb) {
     for (const auto& inst : *bb) {
+      if (earlyIVByStep.contains(&inst)) {
+        continue;
+      }
       if (!isPureForInline(inst) || inst.getType()->isVoidTy() ||
           !isSupportedScalarType(inst.getType())) {
         continue;
@@ -4128,12 +4161,8 @@ struct Lifter {
     if (isConstantLike(incoming)) {
       out.constCopies.push_back(EdgePhiCopies::ConstCopy{dstLoc, incoming});
     } else {
-      Index srcLoc;
-      if (auto* arg = llvm::dyn_cast<llvm::Argument>(incoming)) {
-        srcLoc = argLocalIndex(arg);
-      } else {
-        srcLoc = valueLocals.at(incoming);
-      }
+      Index srcLoc = getReadLocal(incoming);
+      assert(srcLoc != kNoLocal);
       if (srcLoc != dstLoc) {
         out.regCopies.push_back(EdgePhiCopies::RegCopy{dstLoc, srcLoc});
       }
@@ -4234,13 +4263,9 @@ struct Lifter {
     const std::unordered_map<Index, Index>* savedLocs = nullptr) {
     auto getOpVal = [&](const llvm::Value* v) -> Expression* {
       if (savedLocs) {
-        if (auto* arg = llvm::dyn_cast<llvm::Argument>(v)) {
-          Index loc = argLocalIndex(arg);
-          if (auto it = savedLocs->find(loc); it != savedLocs->end()) {
-            return builder.makeLocalGet(it->second, getLocalType(it->second));
-          }
-        } else if (auto it = valueLocals.find(v); it != valueLocals.end()) {
-          if (auto sit = savedLocs->find(it->second); sit != savedLocs->end()) {
+        Index loc = getReadLocal(v);
+        if (loc != kNoLocal) {
+          if (auto sit = savedLocs->find(loc); sit != savedLocs->end()) {
             return builder.makeLocalGet(sit->second, getLocalType(sit->second));
           }
         }
@@ -4342,6 +4367,90 @@ struct Lifter {
           }
           deferredBranchICmps.insert(icmp);
         }
+      }
+    }
+  }
+
+  void computeEarlyIVUpdates() {
+    for (const auto* bb : rpoBlocks) {
+      auto* br = llvm::dyn_cast<llvm::BranchInst>(bb->getTerminator());
+      if (!br || !br->isConditional() ||
+          br->getSuccessor(0) == br->getSuccessor(1)) {
+        continue;
+      }
+      const auto* header = br->getSuccessor(0);
+      const auto* exitBB = br->getSuccessor(1);
+      if (invertedBranches.contains(br)) {
+        std::swap(header, exitBB);
+      }
+      size_t bbIdx = rpoIndex.at(bb);
+      if (!(rpoIndex.at(header) <= bbIdx && rpoIndex.at(exitBB) > bbIdx)) {
+        continue;
+      }
+      if (header->phis().empty()) {
+        continue;
+      }
+      // Require `bb` to be the unique backedge predecessor of `header` so no
+      // other backedge can hoist a conflicting write to `phi`'s local.
+      size_t headerIdx = rpoIndex.at(header);
+      bool uniqueBackedge = true;
+      for (const auto* pred : llvm::predecessors(header)) {
+        auto it = rpoIndex.find(pred);
+        if (it == rpoIndex.end()) {
+          continue;
+        }
+        if (it->second >= headerIdx && pred != bb) {
+          uniqueBackedge = false;
+          break;
+        }
+      }
+      if (!uniqueBackedge) {
+        continue;
+      }
+
+      for (const auto& phi : header->phis()) {
+        if (earlyIVPhis.contains(&phi)) {
+          continue;
+        }
+        auto* intTy = llvm::dyn_cast<llvm::IntegerType>(phi.getType());
+        if (!intTy ||
+            (intTy->getBitWidth() != 32 && intTy->getBitWidth() != 64)) {
+          continue;
+        }
+        auto* stepInst =
+          llvm::dyn_cast<llvm::BinaryOperator>(phi.getIncomingValueForBlock(bb));
+        if (!stepInst || stepInst->getParent() != header ||
+            earlyIVByStep.contains(stepInst)) {
+          continue;
+        }
+        auto opc = stepInst->getOpcode();
+        if (opc != llvm::Instruction::Add && opc != llvm::Instruction::Sub) {
+          continue;
+        }
+        const llvm::Value* other = nullptr;
+        if (stepInst->getOperand(0) == &phi) {
+          other = stepInst->getOperand(1);
+        } else if (opc == llvm::Instruction::Add &&
+                   stepInst->getOperand(1) == &phi) {
+          other = stepInst->getOperand(0);
+        } else {
+          continue;
+        }
+        // Require `other` to be available before any instruction in `header`
+        // (constant, argument, or defined in a strictly dominating block).
+        if (auto* otherInst = llvm::dyn_cast<llvm::Instruction>(other);
+            otherInst && otherInst->getParent() == header) {
+          continue;
+        }
+        // Only apply when `phi` has at least one other use besides `stepInst`
+        // (e.g., an array index or exit check) so `$old` anchors the step at
+        // the top of the loop.
+        if (phi.hasOneUse()) {
+          continue;
+        }
+        earlyIVPhis.insert(&phi);
+        earlyIVByStep[stepInst] = &phi;
+        earlyIVOrderByHeader[header].push_back(stepInst);
       }
     }
   }
@@ -4590,6 +4699,7 @@ struct Lifter {
     recoverTypes();
 
     computeBranchOptInfo();
+    computeEarlyIVUpdates();
     for (const auto* bb : rpoBlocks) {
       computeInlinedInsts(bb);
       computeElidedCheckMems(bb);
@@ -4604,7 +4714,7 @@ struct Lifter {
         if (inst.getType()->isVoidTy() || inlinedInsts.contains(&inst) ||
             deferredBranchICmps.contains(
               llvm::dyn_cast<llvm::ICmpInst>(&inst)) ||
-            getImmutableGlobalLoad(&inst)) {
+            earlyIVByStep.contains(&inst) || getImmutableGlobalLoad(&inst)) {
           continue;
         }
         if (auto* st = llvm::dyn_cast<llvm::StructType>(inst.getType())) {
@@ -4623,9 +4733,17 @@ struct Lifter {
           }
           tupleElemLocals[&inst] = std::move(locs);
         } else {
-          valueLocals[&inst] = allocLocal(getEffectiveWasmType(&inst));
+          Type wt = getEffectiveWasmType(&inst);
+          valueLocals[&inst] = allocLocal(wt);
+          if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&inst);
+              phi && earlyIVPhis.contains(phi)) {
+            earlyIVPhiToOldLocal[phi] = allocLocal(wt);
+          }
         }
       }
+    }
+    for (const auto& [stepInst, phi] : earlyIVByStep) {
+      valueLocals[stepInst] = valueLocals.at(phi);
     }
 
     CFG::Relooper relooper(state.wasmModule);
@@ -4639,11 +4757,24 @@ struct Lifter {
       Block* wasmBlk = cfgBB->Code->cast<Block>();
       inlinedExprs.clear();
 
+      if (auto it = earlyIVOrderByHeader.find(bb);
+          it != earlyIVOrderByHeader.end()) {
+        for (const auto* stepInst : it->second) {
+          const llvm::PHINode* phi = earlyIVByStep.at(stepInst);
+          Index phiLoc = valueLocals.at(phi);
+          Index oldLoc = earlyIVPhiToOldLocal.at(phi);
+          wasmBlk->list.push_back(builder.makeLocalSet(
+            oldLoc, builder.makeLocalGet(phiLoc, getLocalType(phiLoc))));
+          Expression* stepExpr = lowerInstruction(*stepInst, wasmBlk);
+          wasmBlk->list.push_back(builder.makeLocalSet(phiLoc, stepExpr));
+        }
+      }
+
       for (const auto& inst : *bb) {
         if (llvm::isa<llvm::PHINode>(&inst) || inst.isTerminator() ||
             deferredBranchICmps.contains(
               llvm::dyn_cast<llvm::ICmpInst>(&inst)) ||
-            getImmutableGlobalLoad(&inst)) {
+            earlyIVByStep.contains(&inst) || getImmutableGlobalLoad(&inst)) {
           continue;
         }
 
@@ -4820,12 +4951,9 @@ struct Lifter {
                 std::unordered_set<Index> protectedLocs;
                 if (blockHasWasmCall(bb)) {
                   for (unsigned opIdx = 0; opIdx < 2; ++opIdx) {
-                    const llvm::Value* op = deferredICmp->getOperand(opIdx);
-                    if (auto* arg = llvm::dyn_cast<llvm::Argument>(op)) {
-                      protectedLocs.insert(argLocalIndex(arg));
-                    } else if (auto it = valueLocals.find(op);
-                               it != valueLocals.end()) {
-                      protectedLocs.insert(it->second);
+                    Index loc = getReadLocal(deferredICmp->getOperand(opIdx));
+                    if (loc != kNoLocal) {
+                      protectedLocs.insert(loc);
                     }
                   }
                 }
@@ -4845,14 +4973,7 @@ struct Lifter {
                       hoistedDsts.insert(c.dst);
                     }
                     for (unsigned opIdx = 0; opIdx < 2; ++opIdx) {
-                      const llvm::Value* op = deferredICmp->getOperand(opIdx);
-                      Index loc = kNoLocal;
-                      if (auto* arg = llvm::dyn_cast<llvm::Argument>(op)) {
-                        loc = argLocalIndex(arg);
-                      } else if (auto it = valueLocals.find(op);
-                                 it != valueLocals.end()) {
-                        loc = it->second;
-                      }
+                      Index loc = getReadLocal(deferredICmp->getOperand(opIdx));
                       if (loc != kNoLocal && hoistedDsts.contains(loc) &&
                           !savedLocs.contains(loc)) {
                         Type ty = getLocalType(loc);

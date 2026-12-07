@@ -585,4 +585,31 @@
   )
   (local.get $sum)
  )
+
+ ;; 34. Early in-place IV update keeps `i + 1` at the top of a loop BEFORE a
+ ;; trapping array.get (preventing SimplifyLocals from sinking the step past
+ ;; array.get to the bottom of the loop).
+ ;; CHECK:      (func $gc-early-iv-above-array-get (
+ ;; CHECK:       (loop
+ ;; CHECK-NEXT:   (local.set
+ ;; CHECK-NEXT:    (i32.add
+ ;; CHECK-NEXT:     (local.tee
+ ;; CHECK:        (array.get $arr_i32
+ (func $gc-early-iv-above-array-get (export "gc_early_iv_above_array_get") (param $a (ref $arr_i32)) (param $n i32) (result i32)
+  (local $i i32)
+  (local $old i32)
+  (local $sum i32)
+  (if (i32.gt_s (local.get $n) (i32.const 0))
+   (then
+    (loop $lp
+     (local.set $i (i32.add (local.tee $old (local.get $i)) (i32.const 1)))
+     (local.set $sum
+      (i32.add (local.get $sum) (array.get $arr_i32 (local.get $a) (local.get $old)))
+     )
+     (br_if $lp (i32.ne (local.get $old) (local.get $n)))
+    )
+   )
+  )
+  (local.get $sum)
+ )
 )

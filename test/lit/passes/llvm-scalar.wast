@@ -231,8 +231,9 @@
  )
 
  ;; Loop latch containing a Wasm call where the branch condition reads the old
- ;; induction variable: protect the condition operand instead of emitting a
- ;; speculative temp-save copy and update after the call.
+ ;; induction variable (updated by a non-Add/Sub step, so early IV update does
+ ;; not apply): protect the condition operand instead of emitting a speculative
+ ;; temp-save copy and update after the call.
  ;; CHECK:      (func $call-latch-protects-cond-phi (param $0 i32)
  ;; CHECK:       (loop $shape$2$continue
  ;; CHECK:        (call $loop-count
@@ -242,6 +243,38 @@
  ;; CHECK-NEXT:     (local.set $0
  ;; CHECK:          (br $shape$2$continue)
  (func $call-latch-protects-cond-phi (export "call_latch_protects_cond_phi") (param $n i32)
+  (local $old i32)
+  (if (i32.gt_s (local.get $n) (i32.const 0))
+   (then
+    (loop $lp
+     (local.set $n (i32.shr_u (local.tee $old (local.get $n)) (i32.const 1)))
+     (drop (call $loop-count (local.get $old)))
+     (br_if $lp (local.get $old))
+    )
+   )
+  )
+ )
+
+ ;; Single-backedge loop with an Add/Sub IV step where the old value is used
+ ;; across a call and in the backedge condition: early in-place IV update
+ ;; computes the step at the top of the loop via local.tee, eliminating any
+ ;; backedge copy.
+ ;; CHECK:      (func $early-iv-update-top-of-loop (param $0 i32)
+ ;; CHECK:       (loop $shape$2$continue
+ ;; CHECK-NEXT:   (local.set $0
+ ;; CHECK-NEXT:    (i32.sub
+ ;; CHECK-NEXT:     (local.tee $1
+ ;; CHECK-NEXT:      (local.get $0)
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:     (i32.const 1)
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:   )
+ ;; CHECK:        (call $loop-count
+ ;; CHECK:        (if
+ ;; CHECK-NEXT:    (local.get $1)
+ ;; CHECK-NEXT:    (then
+ ;; CHECK-NEXT:     (br $shape$2$continue)
+ (func $early-iv-update-top-of-loop (export "early_iv_update_top_of_loop") (param $n i32)
   (local $old i32)
   (if (i32.gt_s (local.get $n) (i32.const 0))
    (then
