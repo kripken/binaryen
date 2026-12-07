@@ -424,4 +424,35 @@
    )
   )
  )
+
+ ;; 27. ref.test is NOT marked Speculatable, so SimplifyCFG must not hoist it
+ ;; unconditionally out of a short-circuit null guard (`if (is_null) 0 else
+ ;; ref.test`).
+ ;; CHECK:      (func $gc-no-speculate-ref-test (
+ ;; CHECK:       (if
+ ;; CHECK-NEXT:   (ref.is_null
+ ;; CHECK:       (ref.test (ref $pair)
+ (func $gc-no-speculate-ref-test (export "gc_no_speculate_ref_test") (param $x anyref) (result i32)
+  (if (result i32)
+   (if (result i32) (ref.is_null (local.get $x))
+    (then (i32.const 0))
+    (else (ref.test (ref $pair) (local.get $x)))
+   )
+   (then (struct.get $pair $a (ref.cast (ref $pair) (local.get $x))))
+   (else (i32.const -1))
+  )
+ )
+
+ ;; 28. Even without Speculatable, ref.test still has NoUnwind + WillReturn +
+ ;; MemoryEffects::none(), so duplicate ref.test CSEs and unused ref.test DCEs.
+ ;; CHECK:      (func $gc-ref-test-cse-dce (
+ ;; CHECK:       (ref.test (ref $pair)
+ ;; CHECK-NOT:   ref.test
+ (func $gc-ref-test-cse-dce (export "gc_ref_test_cse_dce") (param $x anyref) (result i32)
+  (drop (ref.test (ref $imm_pair) (local.get $x)))
+  (i32.add
+   (ref.test (ref $pair) (local.get $x))
+   (ref.test (ref $pair) (local.get $x))
+  )
+ )
 )

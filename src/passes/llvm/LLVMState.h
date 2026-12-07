@@ -1293,7 +1293,11 @@ struct LLVMState {
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addFnAttr(llvm::Attribute::WillReturn);
-    fn->addFnAttr(llvm::Attribute::Speculatable);
+    // Intentionally omit Speculatable: ref.test is too expensive for
+    // SimplifyCFG to hoist unconditionally out of short-circuit null checks
+    // (e.g. `if (ref.is_null x) 0 else (ref.test x)`). Keeping NoUnwind +
+    // WillReturn + MemoryEffects::none() still allows DCE, GVN/CSE, and
+    // guaranteed-to-execute LICM.
     fn->addParamAttr(0, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
     llvm::AttrBuilder ab(ctx);
@@ -2251,7 +2255,11 @@ struct LLVMState {
     fn->addParamAttr(0, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
     if (speculatableNonNull) {
-      fn->addFnAttr(llvm::Attribute::Speculatable);
+      // Only WTF16 length is O(1); UTF-8 measurement is O(N) and too expensive
+      // to speculate unconditionally in SimplifyCFG.
+      if (op == StringMeasureWTF16) {
+        fn->addFnAttr(llvm::Attribute::Speculatable);
+      }
       fn->addFnAttr(llvm::Attribute::WillReturn);
       fn->addFnAttr(llvm::Attribute::NoUnwind);
     }
@@ -2344,9 +2352,10 @@ struct LLVMState {
     fn->addParamAttr(1, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
     if (canSpeculate) {
+      // Intentionally omit Speculatable: string.eq / string.compare are O(N)
+      // and too expensive for SimplifyCFG to hoist unconditionally.
       fn->addFnAttr(llvm::Attribute::NoUnwind);
       fn->addFnAttr(llvm::Attribute::WillReturn);
-      fn->addFnAttr(llvm::Attribute::Speculatable);
     }
     if (op == StringEqEqual) {
       llvm::AttrBuilder ab(ctx);
@@ -2377,7 +2386,9 @@ struct LLVMState {
     fn->addFnAttr(llvm::Attribute::NoUnwind);
     fn->addFnAttr(llvm::Attribute::NoSync);
     fn->addFnAttr(llvm::Attribute::WillReturn);
-    fn->addFnAttr(llvm::Attribute::Speculatable);
+    // Intentionally omit Speculatable: string.test is a runtime type check
+    // (like ref.test) and too expensive for SimplifyCFG to hoist
+    // unconditionally.
     fn->addParamAttr(0, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
     llvm::AttrBuilder ab(ctx);

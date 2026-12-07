@@ -199,4 +199,79 @@
    (else (f64.ne (local.get $x) (local.get $x)))
   )
  )
+
+ ;; Bottom-tested leaf loop whose backedge PHIs are dead on exit: branch
+ ;; inversion, backedge PHI hoisting, and deferred ICmp lowering remove all edge
+ ;; copies from the backedge so `(then ...)` contains only `(br $loop)` (which
+ ;; `-O3` / `--remove-unused-brs` collapses directly to a single `br_if`).
+ ;; CHECK:      (func $bottom-tested-single-br-if (param $0 i32) (result i32)
+ ;; CHECK:       (loop $shape$1$continue
+ ;; CHECK:        (if
+ ;; CHECK-NEXT:    (i32.ne
+ ;; CHECK:         (then
+ ;; CHECK-NEXT:     (br $shape$1$continue)
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:   )
+ (func $bottom-tested-single-br-if (export "bottom_tested_single_br_if") (param $n i32) (result i32)
+  (local $i i32)
+  (local $old i32)
+  (local $acc i32)
+  (local.set $acc (i32.const 1))
+  (loop $lp
+   (local.set $i (i32.add (local.tee $old (local.get $i)) (i32.const 1)))
+   (local.set $acc
+    (i32.xor
+     (i32.rotl (local.get $acc) (i32.const 3))
+     (local.get $old)
+    )
+   )
+   (br_if $lp (i32.ne (local.get $old) (local.get $n)))
+  )
+  (local.get $acc)
+ )
+
+ ;; Loop latch containing a Wasm call where the branch condition reads the old
+ ;; induction variable: protect the condition operand instead of emitting a
+ ;; speculative temp-save copy and update after the call.
+ ;; CHECK:      (func $call-latch-protects-cond-phi (param $0 i32)
+ ;; CHECK:       (loop $shape$2$continue
+ ;; CHECK:        (call $loop-count
+ ;; CHECK:        (if
+ ;; CHECK-NEXT:    (local.get $0)
+ ;; CHECK-NEXT:    (then
+ ;; CHECK-NEXT:     (local.set $0
+ ;; CHECK:          (br $shape$2$continue)
+ (func $call-latch-protects-cond-phi (export "call_latch_protects_cond_phi") (param $n i32)
+  (local $old i32)
+  (if (i32.gt_s (local.get $n) (i32.const 0))
+   (then
+    (loop $lp
+     (local.set $n (i32.sub (local.tee $old (local.get $n)) (i32.const 1)))
+     (drop (call $loop-count (local.get $old)))
+     (br_if $lp (local.get $old))
+    )
+   )
+  )
+ )
+
+ ;; Mixed dead-on-exit and live-on-exit backedge PHIs (including a live-on-exit
+ ;; swap cycle that depends on a dead-on-exit PHI): must preserve exact results.
+ ;; CHECK:      (func $mixed-backedge-phis (param $0 i32) (param $1 i32) (param $2 i32) (result i32)
+ ;; CHECK:       (loop
+ (func $mixed-backedge-phis (export "mixed_backedge_phis") (param $n i32) (param $a i32) (param $b i32) (result i32)
+  (local $i i32)
+  (local $old i32)
+  (local $dead i32)
+  (local $tmp i32)
+  (local.set $dead (i32.const 7))
+  (loop $lp
+   (local.set $i (i32.add (local.tee $old (local.get $i)) (i32.const 1)))
+   (local.set $tmp (i32.xor (local.get $a) (local.get $dead)))
+   (local.set $a (local.get $b))
+   (local.set $b (local.get $tmp))
+   (local.set $dead (i32.add (local.get $dead) (local.get $old)))
+   (br_if $lp (i32.lt_u (local.get $old) (local.get $n)))
+  )
+  (i32.sub (local.get $a) (local.get $b))
+ )
 )

@@ -142,8 +142,9 @@ struct Lifter {
   Index synthLabelId = 0;
   bool usedRegionExitLabel = false;
 
-  // Reachable blocks in RPO order.
+  // Reachable blocks in RPO order and their RPO indices.
   std::vector<const llvm::BasicBlock*> rpoBlocks;
+  std::unordered_map<const llvm::BasicBlock*, size_t> rpoIndex;
   std::unordered_map<const llvm::BasicBlock*, CFG::Block*> cfgBlocks;
 
   // Mapping from LLVM single SSA value -> Wasm local index.
@@ -162,6 +163,12 @@ struct Lifter {
   std::unordered_map<const llvm::Instruction*, Expression*> inlinedExprs;
   // @__byn.check_mem calls covered by a matching Load/Store in the same block.
   std::unordered_set<const llvm::CallInst*> elidedCheckMems;
+  // Conditional branches inverted so an RPO backedge is the conditional target
+  // (enabling single `br_if $loop`), plus single-use ICmps inverted in-place or
+  // deferred directly into the branch condition (after hoisted backedge PHIs).
+  std::unordered_set<const llvm::BranchInst*> invertedBranches;
+  std::unordered_set<const llvm::ICmpInst*> invertedBranchICmps;
+  std::unordered_set<const llvm::ICmpInst*> deferredBranchICmps;
 
   Lifter(LLVMState& state)
     : state(state), builder(*state.wasmModule),
@@ -572,6 +579,7 @@ struct Lifter {
 
     llvm::ReversePostOrderTraversal<const llvm::Function*> rpot(F);
     for (const auto* bb : rpot) {
+      rpoIndex[bb] = rpoBlocks.size();
       rpoBlocks.push_back(bb);
     }
 
@@ -3848,70 +3856,7 @@ struct Lifter {
         WASM_UNREACHABLE("unexpected scalar bitcast");
       }
       case llvm::Instruction::ICmp: {
-        auto* icmp = llvm::cast<llvm::ICmpInst>(&inst);
-        if (isSupportedRefPtr(icmp->getOperand(0)->getType())) {
-          const llvm::Value* l = icmp->getOperand(0);
-          const llvm::Value* r = icmp->getOperand(1);
-          bool isNe = icmp->getPredicate() == llvm::CmpInst::ICMP_NE;
-          bool lNull = llvm::isa<llvm::ConstantPointerNull>(l);
-          bool rNull = llvm::isa<llvm::ConstantPointerNull>(r);
-          if (lNull && rNull) {
-            return builder.makeConst(Literal(int32_t(isNe ? 0 : 1)));
-          }
-          if (lNull || rNull) {
-            Expression* isNull = builder.makeRefIsNull(getVal(lNull ? r : l));
-            return isNe ? static_cast<Expression*>(
-                            builder.makeUnary(EqZInt32, isNull))
-                        : isNull;
-          }
-          Expression* eq = builder.makeRefEq(getVal(l), getVal(r));
-          return isNe ? static_cast<Expression*>(builder.makeUnary(EqZInt32, eq))
-                      : eq;
-        }
-        unsigned width = llvmIntOrPtrWidth(icmp->getOperand(0)->getType());
-        bool is64 = width > 32;
-        Expression* l = getVal(icmp->getOperand(0));
-        Expression* r = getVal(icmp->getOperand(1));
-        if (icmp->isSigned()) {
-          l = signExtendFromWidth(l, width);
-          r = signExtendFromWidth(r, width);
-        }
-        BinaryOp op;
-        switch (icmp->getPredicate()) {
-          case llvm::CmpInst::ICMP_EQ:
-            op = is64 ? EqInt64 : EqInt32;
-            break;
-          case llvm::CmpInst::ICMP_NE:
-            op = is64 ? NeInt64 : NeInt32;
-            break;
-          case llvm::CmpInst::ICMP_ULT:
-            op = is64 ? LtUInt64 : LtUInt32;
-            break;
-          case llvm::CmpInst::ICMP_ULE:
-            op = is64 ? LeUInt64 : LeUInt32;
-            break;
-          case llvm::CmpInst::ICMP_UGT:
-            op = is64 ? GtUInt64 : GtUInt32;
-            break;
-          case llvm::CmpInst::ICMP_UGE:
-            op = is64 ? GeUInt64 : GeUInt32;
-            break;
-          case llvm::CmpInst::ICMP_SLT:
-            op = is64 ? LtSInt64 : LtSInt32;
-            break;
-          case llvm::CmpInst::ICMP_SLE:
-            op = is64 ? LeSInt64 : LeSInt32;
-            break;
-          case llvm::CmpInst::ICMP_SGT:
-            op = is64 ? GtSInt64 : GtSInt32;
-            break;
-          case llvm::CmpInst::ICMP_SGE:
-            op = is64 ? GeSInt64 : GeSInt32;
-            break;
-          default:
-            WASM_UNREACHABLE("unexpected icmp predicate");
-        }
-        return builder.makeBinary(op, l, r);
+        return lowerICmp(llvm::cast<llvm::ICmpInst>(&inst));
       }
       case llvm::Instruction::FCmp: {
         return lowerFCmp(llvm::cast<llvm::FCmpInst>(&inst), outBlock);
@@ -4097,6 +4042,10 @@ struct Lifter {
           br && br->isConditional()) {
         continue;
       }
+      if (auto* icmp = llvm::dyn_cast<llvm::ICmpInst>(user);
+          icmp && deferredBranchICmps.contains(icmp)) {
+        continue;
+      }
       // Do not inline an add nuw used by a GEP (decomposeMemPtr looks through it).
       if (inst.getOpcode() == llvm::Instruction::Add) {
         if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
@@ -4121,8 +4070,7 @@ struct Lifter {
            getImmutableGlobalLoad(v) != nullptr;
   }
 
-  Expression* emitEdgePhis(const llvm::BasicBlock* pred,
-                           const llvm::BasicBlock* succ) {
+  struct EdgePhiCopies {
     struct RegCopy {
       Index dst;
       Index src;
@@ -4141,53 +4089,64 @@ struct Lifter {
     std::vector<ConstCopy> constCopies;
     std::vector<TupleConstCopy> tupleConstCopies;
 
-    for (const auto& phi : succ->phis()) {
-      const llvm::Value* incoming = phi.getIncomingValueForBlock(pred);
-      if (llvm::isa<llvm::UndefValue>(incoming)) {
-        continue;
-      }
-      if (auto* st = llvm::dyn_cast<llvm::StructType>(phi.getType())) {
-        const auto& dstLocs = tupleElemLocals.at(&phi);
-        for (unsigned i = 0; i < st->getNumElements(); ++i) {
-          Index dstLoc = dstLocs[i];
-          if (dstLoc == kNoLocal || isTupleElemUndef(incoming, i)) {
-            continue;
-          }
-          if (llvm::isa<llvm::ConstantAggregateZero>(incoming) ||
-              llvm::isa<llvm::ConstantStruct>(incoming)) {
-            tupleConstCopies.push_back(TupleConstCopy{dstLoc, incoming, i});
-          } else {
-            Index srcLoc = tupleElemLocals.at(incoming)[i];
-            if (srcLoc != kNoLocal && srcLoc != dstLoc) {
-              regCopies.push_back(RegCopy{dstLoc, srcLoc});
-            }
-          }
+    bool empty() const {
+      return regCopies.empty() && constCopies.empty() &&
+             tupleConstCopies.empty();
+    }
+  };
+
+  void appendPhiCopiesForEdge(const llvm::PHINode& phi,
+                              const llvm::BasicBlock* pred,
+                              EdgePhiCopies& out) const {
+    const llvm::Value* incoming = phi.getIncomingValueForBlock(pred);
+    if (llvm::isa<llvm::UndefValue>(incoming)) {
+      return;
+    }
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(phi.getType())) {
+      const auto& dstLocs = tupleElemLocals.at(&phi);
+      for (unsigned i = 0; i < st->getNumElements(); ++i) {
+        Index dstLoc = dstLocs[i];
+        if (dstLoc == kNoLocal || isTupleElemUndef(incoming, i)) {
+          continue;
         }
-        continue;
-      }
-
-      Index dstLoc = valueLocals.at(&phi);
-
-      if (isConstantLike(incoming)) {
-        constCopies.push_back(ConstCopy{dstLoc, incoming});
-      } else {
-        Index srcLoc;
-        if (auto* arg = llvm::dyn_cast<llvm::Argument>(incoming)) {
-          srcLoc = argLocalIndex(arg);
+        if (llvm::isa<llvm::ConstantAggregateZero>(incoming) ||
+            llvm::isa<llvm::ConstantStruct>(incoming)) {
+          out.tupleConstCopies.push_back(
+            EdgePhiCopies::TupleConstCopy{dstLoc, incoming, i});
         } else {
-          srcLoc = valueLocals.at(incoming);
-        }
-        if (srcLoc != dstLoc) {
-          regCopies.push_back(RegCopy{dstLoc, srcLoc});
+          Index srcLoc = tupleElemLocals.at(incoming)[i];
+          if (srcLoc != kNoLocal && srcLoc != dstLoc) {
+            out.regCopies.push_back(EdgePhiCopies::RegCopy{dstLoc, srcLoc});
+          }
         }
       }
+      return;
     }
 
-    if (regCopies.empty() && constCopies.empty() && tupleConstCopies.empty()) {
+    Index dstLoc = valueLocals.at(&phi);
+
+    if (isConstantLike(incoming)) {
+      out.constCopies.push_back(EdgePhiCopies::ConstCopy{dstLoc, incoming});
+    } else {
+      Index srcLoc;
+      if (auto* arg = llvm::dyn_cast<llvm::Argument>(incoming)) {
+        srcLoc = argLocalIndex(arg);
+      } else {
+        srcLoc = valueLocals.at(incoming);
+      }
+      if (srcLoc != dstLoc) {
+        out.regCopies.push_back(EdgePhiCopies::RegCopy{dstLoc, srcLoc});
+      }
+    }
+  }
+
+  Expression* emitPhiCopies(EdgePhiCopies copies) {
+    if (copies.empty()) {
       return nullptr;
     }
 
     auto* block = builder.makeBlock();
+    auto& regCopies = copies.regCopies;
     while (!regCopies.empty()) {
       int readyIdx = -1;
       for (size_t i = 0; i < regCopies.size(); ++i) {
@@ -4222,16 +4181,302 @@ struct Lifter {
       }
     }
 
-    for (const auto& c : constCopies) {
+    for (const auto& c : copies.constCopies) {
       block->list.push_back(builder.makeLocalSet(c.dst, getVal(c.srcVal)));
     }
-    for (const auto& c : tupleConstCopies) {
+    for (const auto& c : copies.tupleConstCopies) {
       block->list.push_back(
         builder.makeLocalSet(c.dst, getTupleElemVal(c.agg, c.idx)));
     }
 
     block->finalize();
     return block;
+  }
+
+  Expression* emitEdgePhis(const llvm::BasicBlock* pred,
+                           const llvm::BasicBlock* succ) {
+    EdgePhiCopies copies;
+    for (const auto& phi : succ->phis()) {
+      appendPhiCopiesForEdge(phi, pred, copies);
+    }
+    return emitPhiCopies(std::move(copies));
+  }
+
+  bool blockHasWasmCall(const llvm::BasicBlock* bb) const {
+    for (const auto& inst : *bb) {
+      auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (!call) {
+        continue;
+      }
+      auto* callee = call->getCalledFunction();
+      if (!callee) {
+        return true;
+      }
+      if (auto it = state.opaqueOps.find(callee); it != state.opaqueOps.end()) {
+        switch (it->second.kind) {
+          case OpaqueOpKind::Call:
+          case OpaqueOpKind::ReturnCall:
+          case OpaqueOpKind::CallIndirect:
+          case OpaqueOpKind::ReturnCallIndirect:
+          case OpaqueOpKind::CallRef:
+          case OpaqueOpKind::ReturnCallRef:
+            return true;
+          default:
+            break;
+        }
+      }
+    }
+    return false;
+  }
+
+  Expression* lowerICmp(
+    const llvm::ICmpInst* icmp,
+    const std::unordered_map<Index, Index>* savedLocs = nullptr) {
+    auto getOpVal = [&](const llvm::Value* v) -> Expression* {
+      if (savedLocs) {
+        if (auto* arg = llvm::dyn_cast<llvm::Argument>(v)) {
+          Index loc = argLocalIndex(arg);
+          if (auto it = savedLocs->find(loc); it != savedLocs->end()) {
+            return builder.makeLocalGet(it->second, getLocalType(it->second));
+          }
+        } else if (auto it = valueLocals.find(v); it != valueLocals.end()) {
+          if (auto sit = savedLocs->find(it->second); sit != savedLocs->end()) {
+            return builder.makeLocalGet(sit->second, getLocalType(sit->second));
+          }
+        }
+      }
+      return getVal(v);
+    };
+
+    auto pred = icmp->getPredicate();
+    if (invertedBranchICmps.contains(icmp)) {
+      pred = llvm::CmpInst::getInversePredicate(pred);
+    }
+    if (isSupportedRefPtr(icmp->getOperand(0)->getType())) {
+      const llvm::Value* l = icmp->getOperand(0);
+      const llvm::Value* r = icmp->getOperand(1);
+      bool isNe = pred == llvm::CmpInst::ICMP_NE;
+      bool lNull = llvm::isa<llvm::ConstantPointerNull>(l);
+      bool rNull = llvm::isa<llvm::ConstantPointerNull>(r);
+      if (lNull && rNull) {
+        return builder.makeConst(Literal(int32_t(isNe ? 0 : 1)));
+      }
+      if (lNull || rNull) {
+        Expression* isNull = builder.makeRefIsNull(getOpVal(lNull ? r : l));
+        return isNe ? static_cast<Expression*>(
+                        builder.makeUnary(EqZInt32, isNull))
+                    : isNull;
+      }
+      Expression* eq = builder.makeRefEq(getOpVal(l), getOpVal(r));
+      return isNe ? static_cast<Expression*>(builder.makeUnary(EqZInt32, eq))
+                  : eq;
+    }
+    unsigned width = llvmIntOrPtrWidth(icmp->getOperand(0)->getType());
+    bool is64 = width > 32;
+    Expression* l = getOpVal(icmp->getOperand(0));
+    Expression* r = getOpVal(icmp->getOperand(1));
+    if (llvm::CmpInst::isSigned(pred)) {
+      l = signExtendFromWidth(l, width);
+      r = signExtendFromWidth(r, width);
+    }
+    BinaryOp op;
+    switch (pred) {
+      case llvm::CmpInst::ICMP_EQ:
+        op = is64 ? EqInt64 : EqInt32;
+        break;
+      case llvm::CmpInst::ICMP_NE:
+        op = is64 ? NeInt64 : NeInt32;
+        break;
+      case llvm::CmpInst::ICMP_ULT:
+        op = is64 ? LtUInt64 : LtUInt32;
+        break;
+      case llvm::CmpInst::ICMP_ULE:
+        op = is64 ? LeUInt64 : LeUInt32;
+        break;
+      case llvm::CmpInst::ICMP_UGT:
+        op = is64 ? GtUInt64 : GtUInt32;
+        break;
+      case llvm::CmpInst::ICMP_UGE:
+        op = is64 ? GeUInt64 : GeUInt32;
+        break;
+      case llvm::CmpInst::ICMP_SLT:
+        op = is64 ? LtSInt64 : LtSInt32;
+        break;
+      case llvm::CmpInst::ICMP_SLE:
+        op = is64 ? LeSInt64 : LeSInt32;
+        break;
+      case llvm::CmpInst::ICMP_SGT:
+        op = is64 ? GtSInt64 : GtSInt32;
+        break;
+      case llvm::CmpInst::ICMP_SGE:
+        op = is64 ? GeSInt64 : GeSInt32;
+        break;
+      default:
+        WASM_UNREACHABLE("unexpected icmp predicate");
+    }
+    return builder.makeBinary(op, l, r);
+  }
+
+  void computeBranchOptInfo() {
+    for (const auto* bb : rpoBlocks) {
+      auto* br = llvm::dyn_cast<llvm::BranchInst>(bb->getTerminator());
+      if (!br || !br->isConditional() ||
+          br->getSuccessor(0) == br->getSuccessor(1)) {
+        continue;
+      }
+      const auto* trueBB = br->getSuccessor(0);
+      const auto* falseBB = br->getSuccessor(1);
+      size_t bbIdx = rpoIndex.at(bb);
+      bool flipBackedge =
+        rpoIndex.at(falseBB) <= bbIdx && rpoIndex.at(trueBB) > bbIdx;
+      bool directBackedge =
+        rpoIndex.at(trueBB) <= bbIdx && rpoIndex.at(falseBB) > bbIdx;
+      if (flipBackedge) {
+        invertedBranches.insert(br);
+      }
+      if (flipBackedge || directBackedge) {
+        if (auto* icmp = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
+            icmp && icmp->getParent() == bb && icmp->hasOneUse()) {
+          if (flipBackedge) {
+            invertedBranchICmps.insert(icmp);
+          }
+          deferredBranchICmps.insert(icmp);
+        }
+      }
+    }
+  }
+
+  // Returns true if `phi` (defined in `backedgeBB`) may still be read along any
+  // path starting with the edge `pred -> exitBB` before `backedgeBB` redefines
+  // it. Because every SSA PHINode owns distinct Wasm local(s), a PHI that is
+  // dead on the exit edge can safely be updated unconditionally before the
+  // branch (after evaluating the branch condition).
+  bool isPhiLiveOnExit(
+    const llvm::PHINode& phi,
+    const llvm::BasicBlock* pred,
+    const llvm::BasicBlock* exitBB,
+    const std::unordered_set<const llvm::BasicBlock*>& exitReachable,
+    const std::vector<const llvm::BasicBlock*>& reentryPreds) const {
+    for (const llvm::Use& U : phi.uses()) {
+      if (auto* userPhi = llvm::dyn_cast<llvm::PHINode>(U.getUser())) {
+        const llvm::BasicBlock* incBB = userPhi->getIncomingBlock(U);
+        const llvm::BasicBlock* phiBB = userPhi->getParent();
+        if ((incBB == pred && phiBB == exitBB) ||
+            exitReachable.contains(incBB)) {
+          return true;
+        }
+      } else if (auto* userInst =
+                   llvm::dyn_cast<llvm::Instruction>(U.getUser())) {
+        if (exitReachable.contains(userInst->getParent())) {
+          return true;
+        }
+      }
+    }
+    for (const auto* u : reentryPreds) {
+      const llvm::Value* inc = phi.getIncomingValueForBlock(u);
+      if (llvm::isa<llvm::UndefValue>(inc)) {
+        return true;
+      }
+      if (auto* st = llvm::dyn_cast<llvm::StructType>(phi.getType())) {
+        const auto& dstLocs = tupleElemLocals.at(&phi);
+        for (unsigned i = 0; i < st->getNumElements(); ++i) {
+          if (dstLocs[i] != kNoLocal && isTupleElemUndef(inc, i)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  // Splits edge PHI copies for a loop backedge `pred -> backedgeBB` (whose
+  // sibling edge is `pred -> exitBB`) into copies safe to hoist before the
+  // conditional branch (`hoisted`) and copies that must stay on the backedge
+  // (`remaining`). Any copy writing a local in `protectedLocs` (locals read by
+  // the branch condition itself) stays in `remaining` so we neither clobber the
+  // condition nor introduce extra temp-save copies and speculative updates.
+  void splitBackedgePhis(const llvm::BasicBlock* pred,
+                         const llvm::BasicBlock* backedgeBB,
+                         const llvm::BasicBlock* exitBB,
+                         const std::unordered_set<Index>& protectedLocs,
+                         EdgePhiCopies& hoisted,
+                         EdgePhiCopies& remaining) const {
+    if (backedgeBB->phis().empty()) {
+      return;
+    }
+
+    std::unordered_set<const llvm::BasicBlock*> exitReachable;
+    std::vector<const llvm::BasicBlock*> reentryPreds;
+    std::vector<const llvm::BasicBlock*> worklist = {exitBB};
+    exitReachable.insert(exitBB);
+    while (!worklist.empty()) {
+      const auto* u = worklist.back();
+      worklist.pop_back();
+      bool hitsBackedge = false;
+      for (const auto* v : llvm::successors(u)) {
+        if (v == backedgeBB) {
+          hitsBackedge = true;
+        } else if (exitReachable.insert(v).second) {
+          worklist.push_back(v);
+        }
+      }
+      if (hitsBackedge) {
+        reentryPreds.push_back(u);
+      }
+    }
+
+    for (const auto& phi : backedgeBB->phis()) {
+      if (isPhiLiveOnExit(phi, pred, exitBB, exitReachable, reentryPreds)) {
+        appendPhiCopiesForEdge(phi, pred, remaining);
+      } else {
+        appendPhiCopiesForEdge(phi, pred, hoisted);
+      }
+    }
+
+    // Hoisted copies run before remaining copies and before a deferred branch
+    // condition, so no hoisted copy may overwrite a source local read by any
+    // remaining copy or by `protectedLocs`.
+    if (!hoisted.empty() &&
+        (!remaining.regCopies.empty() || !protectedLocs.empty())) {
+      std::unordered_set<Index> remainingSrcs = protectedLocs;
+      for (const auto& c : remaining.regCopies) {
+        remainingSrcs.insert(c.src);
+      }
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (size_t i = 0; i < hoisted.regCopies.size();) {
+          if (remainingSrcs.contains(hoisted.regCopies[i].dst)) {
+            auto c = hoisted.regCopies[i];
+            hoisted.regCopies.erase(hoisted.regCopies.begin() + i);
+            remaining.regCopies.push_back(c);
+            remainingSrcs.insert(c.src);
+            changed = true;
+          } else {
+            ++i;
+          }
+        }
+        for (size_t i = 0; i < hoisted.constCopies.size();) {
+          if (remainingSrcs.contains(hoisted.constCopies[i].dst)) {
+            remaining.constCopies.push_back(hoisted.constCopies[i]);
+            hoisted.constCopies.erase(hoisted.constCopies.begin() + i);
+            changed = true;
+          } else {
+            ++i;
+          }
+        }
+        for (size_t i = 0; i < hoisted.tupleConstCopies.size();) {
+          if (remainingSrcs.contains(hoisted.tupleConstCopies[i].dst)) {
+            remaining.tupleConstCopies.push_back(hoisted.tupleConstCopies[i]);
+            hoisted.tupleConstCopies.erase(hoisted.tupleConstCopies.begin() +
+                                           i);
+            changed = true;
+          } else {
+            ++i;
+          }
+        }
+      }
+    }
   }
 
   // ---- Dense-Cluster + Binary-Search Switch Lowering ----
@@ -4344,6 +4589,7 @@ struct Lifter {
 
     recoverTypes();
 
+    computeBranchOptInfo();
     for (const auto* bb : rpoBlocks) {
       computeInlinedInsts(bb);
       computeElidedCheckMems(bb);
@@ -4356,6 +4602,8 @@ struct Lifter {
     for (const auto* bb : rpoBlocks) {
       for (const auto& inst : *bb) {
         if (inst.getType()->isVoidTy() || inlinedInsts.contains(&inst) ||
+            deferredBranchICmps.contains(
+              llvm::dyn_cast<llvm::ICmpInst>(&inst)) ||
             getImmutableGlobalLoad(&inst)) {
           continue;
         }
@@ -4393,6 +4641,8 @@ struct Lifter {
 
       for (const auto& inst : *bb) {
         if (llvm::isa<llvm::PHINode>(&inst) || inst.isTerminator() ||
+            deferredBranchICmps.contains(
+              llvm::dyn_cast<llvm::ICmpInst>(&inst)) ||
             getImmutableGlobalLoad(&inst)) {
           continue;
         }
@@ -4540,15 +4790,126 @@ struct Lifter {
           } else {
             const auto* trueBB = br->getSuccessor(0);
             const auto* falseBB = br->getSuccessor(1);
-            Expression* condExpr = getVal(br->getCondition());
-            if (!condExpr->is<LocalGet>() && !condExpr->is<Const>()) {
-              Index condLoc = materialize(condExpr, Type::i32, wasmBlk);
-              condExpr = builder.makeLocalGet(condLoc, Type::i32);
+            const llvm::Value* condVal = br->getCondition();
+            auto* deferredICmp = llvm::dyn_cast<llvm::ICmpInst>(condVal);
+            if (deferredICmp && !deferredBranchICmps.contains(deferredICmp)) {
+              deferredICmp = nullptr;
             }
-            cfgBB->AddBranchTo(
-              cfgBlocks.at(trueBB), condExpr, emitEdgePhis(bb, trueBB));
-            cfgBB->AddBranchTo(
-              cfgBlocks.at(falseBB), nullptr, emitEdgePhis(bb, falseBB));
+            if (invertedBranches.contains(br)) {
+              std::swap(trueBB, falseBB);
+            }
+
+            // When branching on a loop backedge (`trueBB`) vs forward exit
+            // (`falseBB`), hoist backedge PHI copies that are dead on the exit
+            // edge into `bb`. This removes edge code from the backedge so
+            // Relooper can emit a single `br_if` instead of wrapping the
+            // backedge in `(if ... (then <phis> (br)))`. When the condition is
+            // a deferred single-use ICmp, emit it directly in the branch
+            // condition so the VM can fuse compare+branch without a scratch
+            // boolean. For call-free latch blocks we save any clobbered ICmp
+            // operand into a temp so inclusive-range loops (`cmp old_i, n`)
+            // still hoist; when `bb` contains a Wasm call we instead protect
+            // the ICmp operands from hoisting so we do not add post-call
+            // spills/speculative updates that hurt VM unrolling.
+            size_t bbIdx = rpoIndex.at(bb);
+            if (rpoIndex.at(trueBB) <= bbIdx && rpoIndex.at(falseBB) > bbIdx) {
+              EdgePhiCopies hoisted;
+              EdgePhiCopies remaining;
+              Expression* condExpr = nullptr;
+              if (deferredICmp) {
+                std::unordered_set<Index> protectedLocs;
+                if (blockHasWasmCall(bb)) {
+                  for (unsigned opIdx = 0; opIdx < 2; ++opIdx) {
+                    const llvm::Value* op = deferredICmp->getOperand(opIdx);
+                    if (auto* arg = llvm::dyn_cast<llvm::Argument>(op)) {
+                      protectedLocs.insert(argLocalIndex(arg));
+                    } else if (auto it = valueLocals.find(op);
+                               it != valueLocals.end()) {
+                      protectedLocs.insert(it->second);
+                    }
+                  }
+                }
+                splitBackedgePhis(
+                  bb, trueBB, falseBB, protectedLocs, hoisted, remaining);
+                std::unordered_map<Index, Index> savedLocs;
+                if (!hoisted.empty()) {
+                  if (protectedLocs.empty()) {
+                    std::unordered_set<Index> hoistedDsts;
+                    for (const auto& c : hoisted.regCopies) {
+                      hoistedDsts.insert(c.dst);
+                    }
+                    for (const auto& c : hoisted.constCopies) {
+                      hoistedDsts.insert(c.dst);
+                    }
+                    for (const auto& c : hoisted.tupleConstCopies) {
+                      hoistedDsts.insert(c.dst);
+                    }
+                    for (unsigned opIdx = 0; opIdx < 2; ++opIdx) {
+                      const llvm::Value* op = deferredICmp->getOperand(opIdx);
+                      Index loc = kNoLocal;
+                      if (auto* arg = llvm::dyn_cast<llvm::Argument>(op)) {
+                        loc = argLocalIndex(arg);
+                      } else if (auto it = valueLocals.find(op);
+                                 it != valueLocals.end()) {
+                        loc = it->second;
+                      }
+                      if (loc != kNoLocal && hoistedDsts.contains(loc) &&
+                          !savedLocs.contains(loc)) {
+                        Type ty = getLocalType(loc);
+                        Index saved = allocLocal(ty);
+                        wasmBlk->list.push_back(builder.makeLocalSet(
+                          saved, builder.makeLocalGet(loc, ty)));
+                        savedLocs[loc] = saved;
+                      }
+                    }
+                  }
+                  if (Expression* hoistedBlock =
+                        emitPhiCopies(std::move(hoisted))) {
+                    wasmBlk->list.push_back(hoistedBlock);
+                  }
+                }
+                condExpr = lowerICmp(deferredICmp, &savedLocs);
+              } else {
+                if (invertedBranches.contains(br)) {
+                  if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(condVal)) {
+                    condExpr =
+                      builder.makeConst(Literal(int32_t(ci->isZero() ? 1 : 0)));
+                  } else {
+                    condExpr = builder.makeUnary(EqZInt32, getVal(condVal));
+                  }
+                } else {
+                  condExpr = getVal(condVal);
+                }
+                std::unordered_set<Index> protectedLocs;
+                if (auto* lg = condExpr->dynCast<LocalGet>()) {
+                  protectedLocs.insert(lg->index);
+                } else if (!condExpr->is<Const>()) {
+                  Index condLoc = materialize(condExpr, Type::i32, wasmBlk);
+                  condExpr = builder.makeLocalGet(condLoc, Type::i32);
+                }
+                splitBackedgePhis(
+                  bb, trueBB, falseBB, protectedLocs, hoisted, remaining);
+                if (Expression* hoistedBlock =
+                      emitPhiCopies(std::move(hoisted))) {
+                  wasmBlk->list.push_back(hoistedBlock);
+                }
+              }
+              cfgBB->AddBranchTo(cfgBlocks.at(trueBB),
+                                 condExpr,
+                                 emitPhiCopies(std::move(remaining)));
+              cfgBB->AddBranchTo(
+                cfgBlocks.at(falseBB), nullptr, emitEdgePhis(bb, falseBB));
+            } else {
+              Expression* condExpr = getVal(condVal);
+              if (!condExpr->is<LocalGet>() && !condExpr->is<Const>()) {
+                Index condLoc = materialize(condExpr, Type::i32, wasmBlk);
+                condExpr = builder.makeLocalGet(condLoc, Type::i32);
+              }
+              cfgBB->AddBranchTo(
+                cfgBlocks.at(trueBB), condExpr, emitEdgePhis(bb, trueBB));
+              cfgBB->AddBranchTo(
+                cfgBlocks.at(falseBB), nullptr, emitEdgePhis(bb, falseBB));
+            }
           }
         } else if (auto* sw = llvm::dyn_cast<llvm::SwitchInst>(term)) {
           unsigned width = sw->getCondition()->getType()->getIntegerBitWidth();
