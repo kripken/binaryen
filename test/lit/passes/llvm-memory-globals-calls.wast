@@ -220,4 +220,41 @@
    )
   )
  )
+
+ ;; Regression test for isPhiLiveOnExit across decomposeMemPtr GEP chains:
+ ;; a loop pointer PHI whose GEP is defined inside the loop and reused by a
+ ;; load after the loop exit must NOT have its backedge update hoisted before
+ ;; the exit branch (otherwise the post-loop load reads the incremented pointer).
+ ;; CHECK:      (func $loop-exit-gep-phi-live (
+ ;; CHECK:       (loop
+ ;; CHECK:       (i32.load8_u
+ (func $loop-exit-gep-phi-live (export "loop_exit_gep_phi_live") (param $n i32) (result i32)
+  (local $p i32)
+  (local $ch i32)
+  (local $next i32)
+  (local $count i32)
+  (local $lim i32)
+  (local.set $lim (i32.and (local.get $n) (i32.const 3)))
+  (i32.store8 (i32.const 100) (i32.const 65))
+  (i32.store8 (i32.const 101) (i32.const 66))
+  (i32.store8 (i32.const 102) (i32.const 67))
+  (i32.store8 (i32.const 103) (i32.const 68))
+  (i32.store8 (i32.const 104) (i32.const 99))
+  (local.set $p (i32.const 100))
+  (loop $lp
+   (local.set $ch (i32.load8_u (local.get $p)))
+   (drop (call $bump_global (local.get $ch)))
+   (local.set $next (i32.add (local.get $p) (i32.const 1)))
+   (if (i32.lt_u (local.get $count) (local.get $lim))
+    (then
+     (local.set $count (i32.add (local.get $count) (i32.const 1)))
+     (local.set $p (local.get $next))
+     (br $lp)
+    )
+   )
+  )
+  ;; Reuses the GEP of $p from the loop header after exiting via the if-false
+  ;; edge; must read byte at $p (100 + $lim), NOT at $next (100 + $lim + 1).
+  (i32.add (local.get $ch) (i32.load8_u (local.get $p)))
+ )
 )

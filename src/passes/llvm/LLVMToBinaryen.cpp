@@ -4466,18 +4466,36 @@ struct Lifter {
     const llvm::BasicBlock* exitBB,
     const std::unordered_set<const llvm::BasicBlock*>& exitReachable,
     const std::vector<const llvm::BasicBlock*>& reentryPreds) const {
-    for (const llvm::Use& U : phi.uses()) {
-      if (auto* userPhi = llvm::dyn_cast<llvm::PHINode>(U.getUser())) {
-        const llvm::BasicBlock* incBB = userPhi->getIncomingBlock(U);
-        const llvm::BasicBlock* phiBB = userPhi->getParent();
-        if ((incBB == pred && phiBB == exitBB) ||
-            exitReachable.contains(incBB)) {
-          return true;
-        }
-      } else if (auto* userInst =
-                   llvm::dyn_cast<llvm::Instruction>(U.getUser())) {
-        if (exitReachable.contains(userInst->getParent())) {
-          return true;
+    // Walk through GEP / `add nuw` pointer chains as well as direct uses:
+    // `decomposeMemPtr()` can look through a GEP/`add nuw` defined inside the
+    // loop and emit a direct `local.get` of `phi` at a Load/Store in
+    // `exitReachable`.
+    std::vector<const llvm::Value*> worklist = {&phi};
+    std::unordered_set<const llvm::Value*> visited = {&phi};
+    while (!worklist.empty()) {
+      const llvm::Value* cur = worklist.back();
+      worklist.pop_back();
+      for (const llvm::Use& U : cur->uses()) {
+        if (auto* userPhi = llvm::dyn_cast<llvm::PHINode>(U.getUser())) {
+          const llvm::BasicBlock* incBB = userPhi->getIncomingBlock(U);
+          const llvm::BasicBlock* phiBB = userPhi->getParent();
+          if ((incBB == pred && phiBB == exitBB) ||
+              exitReachable.contains(incBB)) {
+            return true;
+          }
+        } else if (auto* userInst =
+                     llvm::dyn_cast<llvm::Instruction>(U.getUser())) {
+          if (exitReachable.contains(userInst->getParent())) {
+            return true;
+          }
+          if (llvm::isa<llvm::GetElementPtrInst>(userInst) ||
+              (userInst->getOpcode() == llvm::Instruction::Add &&
+               llvm::cast<llvm::OverflowingBinaryOperator>(userInst)
+                 ->hasNoUnsignedWrap())) {
+            if (visited.insert(userInst).second) {
+              worklist.push_back(userInst);
+            }
+          }
         }
       }
     }
