@@ -25,11 +25,15 @@
 //
 
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "ir/cost.h"
 #include "ir/manipulation.h"
+#include "ir/module-utils.h"
 #include "pass.h"
 #include "passes/llvm/LLVMBridge.h"
+#include "wasm-traversal.h"
 #include "wasm.h"
 
 namespace wasm {
@@ -39,18 +43,186 @@ namespace {
 using InferredAnnotationsMap =
   std::unordered_map<Function*, LLVMBridge::InferredAnnotations>;
 
+// Computes the set of functions in |module| that may directly or transitively
+// allocate fresh GC/host/continuation/exception objects or perform indirect
+// calls (which may target allocators). Uses a fail-closed whitelist of known
+// non-allocating expressions so any newly added allocating opcode defaults to
+// conservatively marking the function as potentially allocating.
+std::unordered_set<Name> computeMayAllocateFuncs(Module* module) {
+  struct FuncAllocInfo {
+    bool mayAllocate = false;
+    std::vector<Name> callees;
+  };
+
+  struct Scanner
+    : public PostWalker<Scanner, UnifiedExpressionVisitor<Scanner>> {
+    FuncAllocInfo& info;
+    explicit Scanner(FuncAllocInfo& info) : info(info) {}
+
+    void visitExpression(Expression* curr) {
+      if (info.mayAllocate) {
+        return;
+      }
+      if (auto* call = curr->dynCast<Call>()) {
+        info.callees.push_back(call->target);
+        return;
+      }
+      switch (curr->_id) {
+        case Expression::Id::NopId:
+        case Expression::Id::BlockId:
+        case Expression::Id::IfId:
+        case Expression::Id::LoopId:
+        case Expression::Id::BreakId:
+        case Expression::Id::SwitchId:
+        case Expression::Id::LocalGetId:
+        case Expression::Id::LocalSetId:
+        case Expression::Id::GlobalGetId:
+        case Expression::Id::GlobalSetId:
+        case Expression::Id::LoadId:
+        case Expression::Id::StoreId:
+        case Expression::Id::AtomicRMWId:
+        case Expression::Id::AtomicCmpxchgId:
+        case Expression::Id::AtomicWaitId:
+        case Expression::Id::AtomicNotifyId:
+        case Expression::Id::AtomicFenceId:
+        case Expression::Id::PauseId:
+        case Expression::Id::SIMDExtractId:
+        case Expression::Id::SIMDReplaceId:
+        case Expression::Id::SIMDShuffleId:
+        case Expression::Id::SIMDTernaryId:
+        case Expression::Id::SIMDShiftId:
+        case Expression::Id::SIMDLoadId:
+        case Expression::Id::SIMDLoadStoreLaneId:
+        case Expression::Id::MemoryInitId:
+        case Expression::Id::DataDropId:
+        case Expression::Id::MemoryCopyId:
+        case Expression::Id::MemoryFillId:
+        case Expression::Id::ConstId:
+        case Expression::Id::UnaryId:
+        case Expression::Id::BinaryId:
+        case Expression::Id::SelectId:
+        case Expression::Id::DropId:
+        case Expression::Id::ReturnId:
+        case Expression::Id::MemorySizeId:
+        case Expression::Id::MemoryGrowId:
+        case Expression::Id::UnreachableId:
+        case Expression::Id::PopId:
+        case Expression::Id::RefNullId:
+        case Expression::Id::RefIsNullId:
+        case Expression::Id::RefFuncId:
+        case Expression::Id::RefEqId:
+        case Expression::Id::TableGetId:
+        case Expression::Id::TableSetId:
+        case Expression::Id::TableSizeId:
+        case Expression::Id::TableGrowId:
+        case Expression::Id::TableFillId:
+        case Expression::Id::TableCopyId:
+        case Expression::Id::TableInitId:
+        case Expression::Id::ElemDropId:
+        case Expression::Id::TryId:
+        case Expression::Id::TryTableId:
+        case Expression::Id::RethrowId:
+        case Expression::Id::ThrowRefId:
+        case Expression::Id::TupleMakeId:
+        case Expression::Id::TupleExtractId:
+        case Expression::Id::RefI31Id:
+        case Expression::Id::I31GetId:
+        case Expression::Id::RefTestId:
+        case Expression::Id::RefCastId:
+        case Expression::Id::RefGetDescId:
+        case Expression::Id::BrOnId:
+        case Expression::Id::StructGetId:
+        case Expression::Id::StructSetId:
+        case Expression::Id::StructRMWId:
+        case Expression::Id::StructCmpxchgId:
+        case Expression::Id::StructWaitId:
+        case Expression::Id::ArrayGetId:
+        case Expression::Id::ArraySetId:
+        case Expression::Id::ArrayLoadId:
+        case Expression::Id::ArrayStoreId:
+        case Expression::Id::ArrayLenId:
+        case Expression::Id::ArrayCopyId:
+        case Expression::Id::ArrayFillId:
+        case Expression::Id::ArrayInitDataId:
+        case Expression::Id::ArrayInitElemId:
+        case Expression::Id::ArrayRMWId:
+        case Expression::Id::ArrayCmpxchgId:
+        case Expression::Id::RefAsId:
+        case Expression::Id::StringConstId:
+        case Expression::Id::StringMeasureId:
+        case Expression::Id::StringEncodeId:
+        case Expression::Id::StringEqId:
+        case Expression::Id::StringTestId:
+        case Expression::Id::StringWTF16GetId:
+        case Expression::Id::WideIntAddSubId:
+        case Expression::Id::WideIntMulId:
+        case Expression::Id::WaitqueueNotifyId:
+        case Expression::Id::PublishId:
+          return;
+        default:
+          // Includes StructNew, ArrayNew*, StringNew/Concat/SliceWTF,
+          // ContNew/Bind, WaitqueueNew, Throw, CallIndirect, CallRef,
+          // Suspend/Resume/StackSwitch, and any future opcodes.
+          info.mayAllocate = true;
+          return;
+      }
+    }
+  };
+
+  ModuleUtils::ParallelFunctionAnalysis<FuncAllocInfo> analysis(
+    *module, [](Function* func, FuncAllocInfo& info) {
+      if (func->imported() || !func->body) {
+        info.mayAllocate = true;
+        return;
+      }
+      Scanner scanner(info);
+      scanner.walk(func->body);
+    });
+
+  std::unordered_set<Name> mayAllocate;
+  std::unordered_map<Name, std::vector<Name>> callers;
+  std::vector<Name> worklist;
+  for (auto& [func, info] : analysis.map) {
+    if (info.mayAllocate) {
+      if (mayAllocate.insert(func->name).second) {
+        worklist.push_back(func->name);
+      }
+    } else {
+      for (Name callee : info.callees) {
+        callers[callee].push_back(func->name);
+      }
+    }
+  }
+  while (!worklist.empty()) {
+    Name cur = worklist.back();
+    worklist.pop_back();
+    auto it = callers.find(cur);
+    if (it == callers.end()) {
+      continue;
+    }
+    for (Name caller : it->second) {
+      if (mayAllocate.insert(caller).second) {
+        worklist.push_back(caller);
+      }
+    }
+  }
+  return mayAllocate;
+}
+
 struct LLVMOptFunc : public Pass {
   InferredAnnotationsMap* inferred;
+  const std::unordered_set<Name>* mayAllocateFuncs;
 
-  explicit LLVMOptFunc(InferredAnnotationsMap* inferred)
-    : inferred(inferred) {}
+  LLVMOptFunc(InferredAnnotationsMap* inferred,
+              const std::unordered_set<Name>* mayAllocateFuncs)
+    : inferred(inferred), mayAllocateFuncs(mayAllocateFuncs) {}
 
   bool isFunctionParallel() override { return true; }
 
   bool invalidatesDWARF() override { return true; }
 
   std::unique_ptr<Pass> create() override {
-    return std::make_unique<LLVMOptFunc>(inferred);
+    return std::make_unique<LLVMOptFunc>(inferred, mayAllocateFuncs);
   }
 
   void runOnFunction(Module* module, Function* func) override {
@@ -73,7 +245,8 @@ struct LLVMOptFunc : public Pass {
     }
 
     LLVMBridge::InferredAnnotations ann;
-    bool modified = LLVMBridge::optimizeFunction(module, func, options, &ann);
+    bool modified = LLVMBridge::optimizeFunction(
+      module, func, options, &ann, mayAllocateFuncs);
     inferred->at(func) = ann;
     if (!modified) {
       return;
@@ -152,6 +325,8 @@ struct LLVMOpt : public Pass {
       }
     }
 
+    std::unordered_set<Name> mayAllocateFuncs = computeMayAllocateFuncs(module);
+
     PassRunner runner(module, getPassOptions());
     runner.setIsNested(true);
     if (hadGlobalEffects) {
@@ -160,7 +335,7 @@ struct LLVMOpt : public Pass {
       runner.add("discard-global-effects");
     }
     runner.add("generate-global-effects");
-    runner.add(std::make_unique<LLVMOptFunc>(&inferred));
+    runner.add(std::make_unique<LLVMOptFunc>(&inferred, &mayAllocateFuncs));
     if (!hadGlobalEffects) {
       runner.add("discard-global-effects");
     }

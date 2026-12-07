@@ -528,4 +528,61 @@
   (local.set $b (call_indirect $tbl (type $i32_fn) (local.get $x) (i32.const 0)))
   (i32.add (local.get $a) (local.get $b))
  )
+
+ ;; 32. A transitive wrapper around an allocator must ALSO not be CSE'd.
+ (func $alloc_pair_wrapper (param $x i32) (result (ref $pair))
+  (call $alloc_pair (local.get $x))
+ )
+ ;; CHECK:      (func $gc-no-cse-transitive-alloc-call (
+ ;; CHECK:       (call $alloc_pair_wrapper
+ ;; CHECK:       (call $alloc_pair_wrapper
+ (func $gc-no-cse-transitive-alloc-call (export "gc_no_cse_transitive_alloc_call") (param $x i32) (result i32)
+  (local $p1 (ref $pair))
+  (local $p2 (ref $pair))
+  (local.set $p1 (call $alloc_pair_wrapper (local.get $x)))
+  (local.set $p2 (call $alloc_pair_wrapper (local.get $x)))
+  (struct.set $pair $a (local.get $p1) (i32.const 10))
+  (struct.set $pair $a (local.get $p2) (i32.const 20))
+  (i32.add
+   (i32.add
+    (struct.get $pair $a (local.get $p1))
+    (struct.get $pair $a (local.get $p2))
+   )
+   (ref.eq (local.get $p1) (local.get $p2))
+  )
+ )
+
+ ;; 33. A pure non-allocating callee returning a reference (like an immutable
+ ;; interface vtable lookup) keeps memory(none) and CAN be hoisted by LICM
+ ;; under --traps-never-happen.
+ (func $lookup_imm_pair (param $a (ref $arr_imm)) (param $idx i32) (result (ref $imm_pair))
+  (array.get $arr_imm (local.get $a) (local.get $idx))
+ )
+ ;; TNH-LABEL: (func $gc-licm-pure-ref-getter-call (
+ ;; TNH:        (call $lookup_imm_pair
+ ;; TNH:        (loop
+ ;; TNH-NOT:     call $lookup_imm_pair
+ ;; TNH:         (i32.const 0)
+ (func $gc-licm-pure-ref-getter-call (export "gc_licm_pure_ref_getter_call") (param $a (ref $arr_imm)) (param $n i32) (result i32)
+  (local $i i32)
+  (local $sum i32)
+  (if (i32.gt_s (local.get $n) (i32.const 0))
+   (then
+    (loop $lp
+     (local.set $sum
+      (i32.xor
+       (i32.rotl (local.get $sum) (i32.const 3))
+       (i32.add
+        (local.get $i)
+        (struct.get $imm_pair $x (call $lookup_imm_pair (local.get $a) (i32.const 0)))
+       )
+      )
+     )
+     (local.set $i (i32.add (local.get $i) (i32.const 1)))
+     (br_if $lp (i32.lt_s (local.get $i) (local.get $n)))
+    )
+   )
+  )
+  (local.get $sum)
+ )
 )

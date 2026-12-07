@@ -470,14 +470,19 @@ struct LLVMState {
   llvm::DenseMap<const llvm::Function*, OpaqueOpInfo> opaqueOps;
   llvm::DenseMap<int, llvm::Function*> simpleOpaqueFuncs;
   std::unordered_map<std::string, llvm::Function*> namedOpaqueFuncs;
+  // Optional module-wide set of functions that may directly or transitively
+  // allocate fresh object identity (or call indirectly/imported). When null,
+  // conservatively assumes any callee may allocate.
+  const std::unordered_set<Name>* mayAllocateFuncs = nullptr;
 
   LLVMState(Module* wasmModule,
             Function* wasmFunc,
             const PassOptions& options,
             llvm::LLVMContext& ctx,
-            llvm::Module& llvmMod)
+            llvm::Module& llvmMod,
+            const std::unordered_set<Name>* mayAllocateFuncs = nullptr)
     : wasmModule(wasmModule), wasmFunc(wasmFunc), options(options), ctx(ctx),
-      llvmMod(llvmMod), tbaa(ctx) {
+      llvmMod(llvmMod), tbaa(ctx), mayAllocateFuncs(mayAllocateFuncs) {
     for (size_t i = 0; i < wasmModule->memories.size(); ++i) {
       Memory* mem = wasmModule->memories[i].get();
       memories.push_back(mem);
@@ -973,6 +978,7 @@ struct LLVMState {
                         bool isReturnCall,
                         Type resultType,
                         bool isNonGenerative,
+                        bool mayAllocate,
                         bool readsTable) {
     bool hasEH = wasmModule->features.hasExceptionHandling();
     if (isReturnCall) {
@@ -1000,12 +1006,15 @@ struct LLVMState {
     }
 
     // Binaryen's EffectAnalyzer does not mark GC allocations (struct.new,
-    // array.new, etc.) as writesGlobalState(). If a callee can return a
-    // reference type with observable object identity or mutable state, mark it
-    // as reading/writing InaccessibleMem so EarlyCSE/GVN/LICM never merge two
-    // distinct allocations into one shared object.
-    bool mayAllocateIdentity =
-      !isReturnCall && !isNonGenerative && !isScalarNonIdentityType(resultType);
+    // array.new, etc.) as writesGlobalState(). If a callee may allocate and can
+    // return a reference type with observable object identity or mutable state,
+    // mark it as reading/writing InaccessibleMem so EarlyCSE/GVN/LICM never
+    // merge two distinct allocations into one shared object. Known
+    // non-allocating callees (such as pure interface vtable lookups) keep
+    // MemoryEffects::none()/readOnly().
+    bool mayAllocateIdentity = !isReturnCall && !isNonGenerative &&
+                               mayAllocate &&
+                               !isScalarNonIdentityType(resultType);
     if (!eff->writesGlobalState() && !eff->readsMutableGlobalState() &&
         !readsTable && !eff->hasSynchronization()) {
       if (mayAllocateIdentity) {
@@ -1049,12 +1058,15 @@ struct LLVMState {
     if (!isReturn && sig.results.isNonNullableRef()) {
       fn->addRetAttr(llvm::Attribute::NonNull);
     }
+    bool calleeMayAllocate =
+      !mayAllocateFuncs || mayAllocateFuncs->contains(target);
     applyCallEffects(fn,
                      targetFunc->effects ? targetFunc->effects.get() : nullptr,
                      /*canImplicitTrap=*/false,
                      isReturn,
                      sig.results,
                      /*isNonGenerative=*/targetFunc->funcAnnotations.idempotent,
+                     calleeMayAllocate,
                      /*readsTable=*/false);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCall : OpaqueOpKind::Call;
@@ -1103,6 +1115,7 @@ struct LLVMState {
                      isReturn,
                      sig.results,
                      /*isNonGenerative=*/false,
+                     /*mayAllocate=*/true,
                      /*readsTable=*/true);
     OpaqueOpInfo info;
     info.kind =
@@ -1155,6 +1168,7 @@ struct LLVMState {
                      isReturn,
                      sig.results,
                      /*isNonGenerative=*/false,
+                     /*mayAllocate=*/true,
                      /*readsTable=*/false);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCallRef : OpaqueOpKind::CallRef;
