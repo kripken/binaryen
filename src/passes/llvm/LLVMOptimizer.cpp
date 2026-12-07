@@ -863,29 +863,6 @@ bool inferRemovableIfUnused(const LLVMState& state,
   return hasReturn;
 }
 
-// Returns true if |t| cannot carry freshly-allocated GC object identity.
-bool isScalarNonIdentityType(Type t) {
-  if (t == Type::none) {
-    return true;
-  }
-  if (t.isTuple()) {
-    for (Type elem : t) {
-      if (!isScalarNonIdentityType(elem)) {
-        return false;
-      }
-    }
-    return true;
-  }
-  if (t.isNumber()) {
-    return true;
-  }
-  if (t.isRef()) {
-    HeapType ht = t.getHeapType();
-    return ht.isFunction() || ht == HeapType::i31 || ht.isBottom();
-  }
-  return false;
-}
-
 bool isImmutableWasmGlobalLoad(const llvm::LoadInst* li,
                                const LLVMState& state) {
   if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(
@@ -1044,7 +1021,7 @@ bool inferIdempotent(const LLVMState& state,
 
   const bool hasEH = state.wasmModule->features.hasExceptionHandling();
   const bool scalarResult =
-    isScalarNonIdentityType(state.wasmFunc->getResults());
+    LLVMState::isScalarNonIdentityType(state.wasmFunc->getResults());
   bool hasReturn = false;
 
   for (const llvm::BasicBlock& BB : F) {

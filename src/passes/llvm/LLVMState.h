@@ -944,10 +944,36 @@ struct LLVMState {
     return fn;
   }
 
+  // Returns true if `t` cannot carry freshly-allocated GC/host object identity.
+  static bool isScalarNonIdentityType(Type t) {
+    if (t == Type::none) {
+      return true;
+    }
+    if (t.isTuple()) {
+      for (Type elem : t) {
+        if (!isScalarNonIdentityType(elem)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (t.isNumber()) {
+      return true;
+    }
+    if (t.isRef()) {
+      HeapType ht = t.getHeapType();
+      return ht.isFunction() || ht == HeapType::i31 || ht.isBottom();
+    }
+    return false;
+  }
+
   void applyCallEffects(llvm::Function* fn,
                         const EffectAnalyzer* eff,
                         bool canImplicitTrap,
-                        bool isReturnCall) {
+                        bool isReturnCall,
+                        Type resultType,
+                        bool isNonGenerative,
+                        bool readsTable) {
     bool hasEH = wasmModule->features.hasExceptionHandling();
     if (isReturnCall) {
       fn->addFnAttr(llvm::Attribute::NoReturn);
@@ -973,11 +999,29 @@ struct LLVMState {
       fn->addFnAttr(llvm::Attribute::NoSync);
     }
 
+    // Binaryen's EffectAnalyzer does not mark GC allocations (struct.new,
+    // array.new, etc.) as writesGlobalState(). If a callee can return a
+    // reference type with observable object identity or mutable state, mark it
+    // as reading/writing InaccessibleMem so EarlyCSE/GVN/LICM never merge two
+    // distinct allocations into one shared object.
+    bool mayAllocateIdentity =
+      !isReturnCall && !isNonGenerative && !isScalarNonIdentityType(resultType);
     if (!eff->writesGlobalState() && !eff->readsMutableGlobalState() &&
-        !eff->hasSynchronization()) {
-      fn->setMemoryEffects(llvm::MemoryEffects::none());
+        !readsTable && !eff->hasSynchronization()) {
+      if (mayAllocateIdentity) {
+        fn->setMemoryEffects(
+          llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+      } else {
+        fn->setMemoryEffects(llvm::MemoryEffects::none());
+      }
     } else if (!eff->writesGlobalState() && !eff->hasSynchronization()) {
-      fn->setMemoryEffects(llvm::MemoryEffects::readOnly());
+      if (mayAllocateIdentity) {
+        fn->setMemoryEffects(
+          llvm::MemoryEffects::readOnly() |
+          llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+      } else {
+        fn->setMemoryEffects(llvm::MemoryEffects::readOnly());
+      }
     } else {
       fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     }
@@ -1008,7 +1052,10 @@ struct LLVMState {
     applyCallEffects(fn,
                      targetFunc->effects ? targetFunc->effects.get() : nullptr,
                      /*canImplicitTrap=*/false,
-                     isReturn);
+                     isReturn,
+                     sig.results,
+                     /*isNonGenerative=*/targetFunc->funcAnnotations.idempotent,
+                     /*readsTable=*/false);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCall : OpaqueOpKind::Call;
     info.name = target;
@@ -1050,7 +1097,13 @@ struct LLVMState {
         it != wasmModule->indirectCallEffects.end()) {
       eff = it->second.get();
     }
-    applyCallEffects(fn, eff, /*canImplicitTrap=*/true, isReturn);
+    applyCallEffects(fn,
+                     eff,
+                     /*canImplicitTrap=*/true,
+                     isReturn,
+                     sig.results,
+                     /*isNonGenerative=*/false,
+                     /*readsTable=*/true);
     OpaqueOpInfo info;
     info.kind =
       isReturn ? OpaqueOpKind::ReturnCallIndirect : OpaqueOpKind::CallIndirect;
@@ -1096,7 +1149,13 @@ struct LLVMState {
     // Baseline declaration assumes target could be null; non-null call sites
     // may refine willreturn below.
     (void)targetNonNull;
-    applyCallEffects(fn, eff, /*canImplicitTrap=*/true, isReturn);
+    applyCallEffects(fn,
+                     eff,
+                     /*canImplicitTrap=*/true,
+                     isReturn,
+                     sig.results,
+                     /*isNonGenerative=*/false,
+                     /*readsTable=*/false);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCallRef : OpaqueOpKind::CallRef;
     info.heapType = heapType;

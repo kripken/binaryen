@@ -10,8 +10,10 @@
  (type $packed (struct (field $b (mut i8)) (field $h i16)))
  (type $arr_i32 (array (mut i32)))
  (type $arr_imm (array (ref $imm_pair)))
+ (type $i32_fn (func (param i32) (result i32)))
  (memory $mem 1 10)
  (table $tbl 4 funcref)
+ (elem declare func $pure_inc $pure_dec)
  (global $escaped (mut (ref null $pair)) (ref.null none))
  (global $g_imm_pair (ref $imm_pair) (struct.new $imm_pair (i32.const 10) (i32.const 20)))
  (tag $exn (param i32))
@@ -454,5 +456,76 @@
    (ref.test (ref $pair) (local.get $x))
    (ref.test (ref $pair) (local.get $x))
   )
+ )
+
+ ;; 29. A callee that allocates a fresh GC object without writing global state
+ ;; must NOT be treated as memory(none) / CSE'd: two calls must produce distinct
+ ;; objects with independent mutable state (and ref.eq == 0).
+ (func $alloc_pair (param $x i32) (result (ref $pair))
+  (struct.new $pair (local.get $x) (i32.const 0))
+ )
+ ;; CHECK:      (func $gc-no-cse-alloc-call (
+ ;; CHECK:       (call $alloc_pair
+ ;; CHECK:       (call $alloc_pair
+ (func $gc-no-cse-alloc-call (export "gc_no_cse_alloc_call") (param $x i32) (result i32)
+  (local $p1 (ref $pair))
+  (local $p2 (ref $pair))
+  (local.set $p1 (call $alloc_pair (local.get $x)))
+  (local.set $p2 (call $alloc_pair (local.get $x)))
+  (struct.set $pair $a (local.get $p1) (i32.const 10))
+  (struct.set $pair $a (local.get $p2) (i32.const 20))
+  (i32.add
+   (i32.add
+    (struct.get $pair $a (local.get $p1))
+    (struct.get $pair $a (local.get $p2))
+   )
+   (ref.eq (local.get $p1) (local.get $p2))
+  )
+ )
+
+ ;; 30. A loop-invariant call to a GC allocator must NOT be hoisted out of a
+ ;; loop by LICM (each iteration must get a distinct object).
+ ;; CHECK:      (func $gc-no-licm-alloc-call (
+ ;; CHECK:       (loop
+ ;; CHECK:        (call $alloc_pair
+ (func $gc-no-licm-alloc-call (export "gc_no_licm_alloc_call") (param $n i32) (result i32)
+  (local $i i32)
+  (local $prev (ref null $pair))
+  (local $cur (ref $pair))
+  (local $same i32)
+  (loop $lp
+   (if (i32.lt_s (local.get $i) (local.get $n))
+    (then
+     (local.set $cur (call $alloc_pair (i32.const 1)))
+     (local.set $same (i32.add (local.get $same) (ref.eq (local.get $prev) (local.get $cur))))
+     (local.set $prev (local.get $cur))
+     (local.set $i (i32.add (local.get $i) (i32.const 1)))
+     (br $lp)
+    )
+   )
+  )
+  (local.get $same)
+ )
+
+ ;; 31. call_indirect reads the table, so two call_indirects separated by
+ ;; table.set must NOT be CSE'd even when all target functions are pure.
+ (func $pure_inc (type $i32_fn) (param $x i32) (result i32)
+  (i32.add (local.get $x) (i32.const 1))
+ )
+ (func $pure_dec (type $i32_fn) (param $x i32) (result i32)
+  (i32.sub (local.get $x) (i32.const 1))
+ )
+ ;; CHECK:      (func $gc-call-indirect-no-cse-across-table-set (
+ ;; CHECK:       (call_indirect $tbl (type $i32_fn)
+ ;; CHECK:       (table.set $tbl
+ ;; CHECK:       (call_indirect $tbl (type $i32_fn)
+ (func $gc-call-indirect-no-cse-across-table-set (export "gc_call_indirect_no_cse_across_table_set") (param $x i32) (result i32)
+  (local $a i32)
+  (local $b i32)
+  (table.set $tbl (i32.const 0) (ref.func $pure_inc))
+  (local.set $a (call_indirect $tbl (type $i32_fn) (local.get $x) (i32.const 0)))
+  (table.set $tbl (i32.const 0) (ref.func $pure_dec))
+  (local.set $b (call_indirect $tbl (type $i32_fn) (local.get $x) (i32.const 0)))
+  (i32.add (local.get $a) (local.get $b))
  )
 )
