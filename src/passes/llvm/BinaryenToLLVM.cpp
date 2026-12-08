@@ -181,7 +181,10 @@ struct SupportScanner
         auto* ld = curr->cast<Load>();
         if (!checkMemorySupported(ld->memory) ||
             (ld->bytes != 1 && ld->bytes != 2 && ld->bytes != 4 &&
-             ld->bytes != 8 && ld->bytes != 16)) {
+             ld->bytes != 8 && ld->bytes != 16) ||
+            (ld->type == Type::f32 && ld->bytes != 4) ||
+            (ld->type == Type::f64 && ld->bytes != 8) ||
+            (ld->type == Type::v128 && ld->bytes != 16)) {
           supported = false;
         }
         return;
@@ -191,7 +194,10 @@ struct SupportScanner
         if (!checkMemorySupported(st->memory) ||
             !isSupportedType(st->valueType) ||
             (st->bytes != 1 && st->bytes != 2 && st->bytes != 4 &&
-             st->bytes != 8 && st->bytes != 16)) {
+             st->bytes != 8 && st->bytes != 16) ||
+            (st->valueType == Type::f32 && st->bytes != 4) ||
+            (st->valueType == Type::f64 && st->bytes != 8) ||
+            (st->valueType == Type::v128 && st->bytes != 16)) {
           supported = false;
         }
         return;
