@@ -943,7 +943,8 @@ struct Lifter {
 
   // Step 2: Monotone fixed-point Binaryen Type recovery via LUBFinder for
   // non-integral reference pointers and tuple structs containing references.
-  void recoverTypes() {
+  // Returns false if the fixed point fails to converge within the bound.
+  bool recoverTypes() {
     auto* F = state.llvmFunc;
     for (const auto& arg : F->args()) {
       Type wt = state.wasmFunc->getLocalType(argLocalIndex(&arg));
@@ -1109,11 +1110,16 @@ struct Lifter {
                   } else if (rTy.isBottomRef()) {
                     changed |= setRefType(call, rTy.with(NonNullable));
                   }
-                } else if (info.kind == OpaqueOpKind::RefAs &&
-                           info.refAsOp == RefAsNonNull) {
+                } else if (info.kind == OpaqueOpKind::RefAs) {
                   Type rTy = getRecoveredType(call->getArgOperand(0));
                   if (rTy.isRef()) {
-                    changed |= setRefType(call, rTy.with(NonNullable));
+                    if (info.refAsOp == RefAsNonNull) {
+                      changed |= setRefType(call, rTy.with(NonNullable));
+                    } else if (info.refAsOp == AnyConvertExtern ||
+                               info.refAsOp == ExternConvertAny) {
+                      changed |= setRefType(
+                        call, info.resultType.with(rTy.getNullability()));
+                    }
                   }
                 } else if (info.kind == OpaqueOpKind::Publish) {
                   Type rTy = getRecoveredType(call->getArgOperand(0));
@@ -1229,6 +1235,7 @@ struct Lifter {
         }
       }
     }
+    return !changed;
   }
 
   // Defensive subtype check for every reference-consuming site. If LLVM's
@@ -1286,8 +1293,143 @@ struct Lifter {
       return true;
     };
 
+    auto checkTupleElemSub = [&](const llvm::Value* agg,
+                                 unsigned idx,
+                                 Type expected) -> bool {
+      if (!expected.isRef()) {
+        return true;
+      }
+      if (llvm::isa<llvm::UndefValue>(agg)) {
+        return true;
+      }
+      if (auto* cs = llvm::dyn_cast<llvm::ConstantStruct>(agg);
+          cs && llvm::isa<llvm::UndefValue>(cs->getOperand(idx))) {
+        return true;
+      }
+      auto* st = llvm::cast<llvm::StructType>(agg->getType());
+      Type actual = getRecoveredTupleElemType(agg, idx);
+      if (actual == Type::unreachable) {
+        actual = Type(bottomHeapTypeForRefAddrSpace(
+                        st->getElementType(idx)->getPointerAddressSpace()),
+                      Nullable);
+      }
+      actual = sanitizeLocalType(actual);
+      return Type::isSubType(actual, expected);
+    };
+
+    auto getEffectiveTupleElemType = [&](const llvm::Value* agg,
+                                         unsigned idx) -> Type {
+      auto* st = llvm::cast<llvm::StructType>(agg->getType());
+      Type t = getRecoveredTupleElemType(agg, idx);
+      if (t == Type::unreachable && isSupportedRefPtr(st->getElementType(idx))) {
+        t = Type(bottomHeapTypeForRefAddrSpace(
+                   st->getElementType(idx)->getPointerAddressSpace()),
+                 Nullable);
+      }
+      return t;
+    };
+
     for (const auto* bb : rpoBlocks) {
       for (const auto& inst : *bb) {
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(&inst)) {
+          if (isSupportedRefPtr(phi->getType())) {
+            Type dstTy = sanitizeLocalType(getEffectiveWasmType(phi));
+            for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+              if (!checkSub(phi->getIncomingValue(i), dstTy)) {
+                return false;
+              }
+            }
+          } else if (auto* st = llvm::dyn_cast<llvm::StructType>(phi->getType())) {
+            for (unsigned elemIdx = 0; elemIdx < st->getNumElements();
+                 ++elemIdx) {
+              if (!isSupportedRefPtr(st->getElementType(elemIdx))) {
+                continue;
+              }
+              Type dstTy =
+                sanitizeLocalType(getEffectiveTupleElemType(phi, elemIdx));
+              for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+                if (!checkTupleElemSub(
+                      phi->getIncomingValue(i), elemIdx, dstTy)) {
+                  return false;
+                }
+              }
+            }
+          }
+          continue;
+        }
+        if (auto* sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+          if (isSupportedRefPtr(sel->getType())) {
+            Type dstTy = getEffectiveWasmType(sel);
+            if (!inlinedInsts.contains(sel)) {
+              dstTy = sanitizeLocalType(dstTy);
+            }
+            if (!checkSub(sel->getTrueValue(), dstTy) ||
+                !checkSub(sel->getFalseValue(), dstTy)) {
+              return false;
+            }
+          } else if (auto* st = llvm::dyn_cast<llvm::StructType>(sel->getType())) {
+            for (unsigned elemIdx = 0; elemIdx < st->getNumElements();
+                 ++elemIdx) {
+              if (!isSupportedRefPtr(st->getElementType(elemIdx))) {
+                continue;
+              }
+              Type dstTy =
+                sanitizeLocalType(getEffectiveTupleElemType(sel, elemIdx));
+              if (!checkTupleElemSub(sel->getTrueValue(), elemIdx, dstTy) ||
+                  !checkTupleElemSub(sel->getFalseValue(), elemIdx, dstTy)) {
+                return false;
+              }
+            }
+          }
+          continue;
+        }
+        if (auto* iv = llvm::dyn_cast<llvm::InsertValueInst>(&inst)) {
+          auto* st = llvm::cast<llvm::StructType>(iv->getType());
+          unsigned insertIdx = iv->getIndices()[0];
+          for (unsigned elemIdx = 0; elemIdx < st->getNumElements();
+               ++elemIdx) {
+            if (!isSupportedRefPtr(st->getElementType(elemIdx))) {
+              continue;
+            }
+            Type dstTy =
+              sanitizeLocalType(getEffectiveTupleElemType(iv, elemIdx));
+            if (elemIdx == insertIdx) {
+              if (!checkSub(iv->getInsertedValueOperand(), dstTy)) {
+                return false;
+              }
+            } else if (!checkTupleElemSub(
+                         iv->getAggregateOperand(), elemIdx, dstTy)) {
+              return false;
+            }
+          }
+          continue;
+        }
+        if (llvm::isa<llvm::FreezeInst>(&inst) ||
+            llvm::isa<llvm::BitCastInst>(&inst)) {
+          if (isSupportedRefPtr(inst.getType())) {
+            Type dstTy = getEffectiveWasmType(&inst);
+            if (!inlinedInsts.contains(&inst)) {
+              dstTy = sanitizeLocalType(dstTy);
+            }
+            if (!checkSub(inst.getOperand(0), dstTy)) {
+              return false;
+            }
+          } else if (auto* st =
+                       llvm::dyn_cast<llvm::StructType>(inst.getType())) {
+            for (unsigned elemIdx = 0; elemIdx < st->getNumElements();
+                 ++elemIdx) {
+              if (!isSupportedRefPtr(st->getElementType(elemIdx))) {
+                continue;
+              }
+              Type dstTy =
+                sanitizeLocalType(getEffectiveTupleElemType(&inst, elemIdx));
+              if (!checkTupleElemSub(inst.getOperand(0), elemIdx, dstTy)) {
+                return false;
+              }
+            }
+          }
+          continue;
+        }
         if (auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
           if (ret->getReturnValue()) {
             if (!checkTupleSub(ret->getReturnValue(), expectedResultType())) {
@@ -4797,7 +4939,9 @@ struct Lifter {
       return false;
     }
 
-    recoverTypes();
+    if (!recoverTypes()) {
+      return false;
+    }
 
     computeBranchOptInfo();
     computeEarlyIVUpdates();
