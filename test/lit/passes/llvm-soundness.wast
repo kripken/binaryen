@@ -281,4 +281,16 @@
    (local.get $r)
   )
  )
+
+ ;; 11. Blocking waits (memory.atomic.wait / struct.wait) may block forever
+ ;; without trapping: under --traps-never-happen they must NOT be marked
+ ;; WillReturn and deleted before unreachable.
+ ;; CHECK:      (func $atomic-wait-before-unreachable
+ ;; CHECK:       (memory.atomic.wait32 $smem
+ ;; TNH:        (func $atomic-wait-before-unreachable
+ ;; TNH:         (memory.atomic.wait32 $smem
+ (func $atomic-wait-before-unreachable (param $p i32)
+  (drop (memory.atomic.wait32 $smem (local.get $p) (i32.const 0) (i64.const -1)))
+  (unreachable)
+ )
 )

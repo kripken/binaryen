@@ -2496,7 +2496,8 @@ struct Lowerer {
         curr->offset, curr->expectedType, curr->memory),
       {ptrIdx, expected, timeout});
     if (state.options.trapsNeverHappen) {
-      call->addFnAttr(llvm::Attribute::WillReturn);
+      // Omit WillReturn: atomic.wait can block indefinitely waiting for a
+      // notification (e.g. negative timeout) without trapping.
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
     return call;
@@ -2612,7 +2613,8 @@ struct Lowerer {
       state.getOrCreateStructWaitFunc(ht, curr->index),
       {r, wq, expected, timeout});
     if (state.options.trapsNeverHappen) {
-      call->addFnAttr(llvm::Attribute::WillReturn);
+      // Omit WillReturn: struct.wait can block indefinitely waiting for a
+      // notification without trapping.
       call->addFnAttr(llvm::Attribute::NoUnwind);
       markArgNonNullIfTNH(call, 0);
       markArgNonNullIfTNH(call, 1);
