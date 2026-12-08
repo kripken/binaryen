@@ -54,6 +54,7 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
   struct FuncScanInfo {
     bool mayAllocate = false;
     bool mayCallIndirect = false;
+    bool mayReadPassiveSegment = false;
     bool hasCallRef = false;
     std::vector<Name> callees;
   };
@@ -76,6 +77,16 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
       if (curr->is<CallRef>()) {
         info.hasCallRef = true;
         info.mayAllocate = true;
+        return;
+      }
+      if (curr->is<ArrayNewData>() || curr->is<ArrayNewElem>()) {
+        info.mayReadPassiveSegment = true;
+        info.mayAllocate = true;
+        return;
+      }
+      if (curr->is<MemoryInit>() || curr->is<TableInit>() ||
+          curr->is<ArrayInitData>() || curr->is<ArrayInitElem>()) {
+        info.mayReadPassiveSegment = true;
         return;
       }
       if (info.mayAllocate) {
@@ -199,6 +210,9 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
     if (info.mayCallIndirect) {
       result.anyCallIndirect = true;
     }
+    if (info.mayReadPassiveSegment) {
+      result.anyReadPassiveSegment = true;
+    }
     for (Name callee : info.callees) {
       callers[callee].push_back(func->name);
     }
@@ -229,9 +243,15 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
         (info.hasCallRef && result.anyCallIndirect)) {
       result.mayCallIndirect.insert(func->name);
     }
+    if (func->imported() || !func->body || info.mayReadPassiveSegment ||
+        ((info.mayCallIndirect || info.hasCallRef) &&
+         result.anyReadPassiveSegment)) {
+      result.mayReadPassiveSegment.insert(func->name);
+    }
   }
   propagate(result.mayAllocate);
   propagate(result.mayCallIndirect);
+  propagate(result.mayReadPassiveSegment);
   return result;
 }
 

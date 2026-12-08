@@ -984,7 +984,8 @@ struct LLVMState {
                         Type resultType,
                         bool isNonGenerative,
                         bool mayAllocate,
-                        bool readsTable) {
+                        bool readsTable,
+                        bool readsPassiveSegment) {
     bool hasEH = wasmModule->features.hasExceptionHandling();
     if (isReturnCall) {
       fn->addFnAttr(llvm::Attribute::NoReturn);
@@ -1026,7 +1027,7 @@ struct LLVMState {
     // delete stores preceding the trailing `unreachable`).
     if (!isReturnCall && !eff->writesGlobalState() &&
         !eff->readsMutableGlobalState() && !readsTable &&
-        !eff->hasSynchronization()) {
+        !readsPassiveSegment && !eff->hasSynchronization()) {
       if (mayAllocateIdentity) {
         fn->setMemoryEffects(
           llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
@@ -1072,6 +1073,8 @@ struct LLVMState {
       !callInfo || callInfo->mayAllocate.contains(target);
     bool calleeReadsTable =
       !callInfo || callInfo->mayCallIndirect.contains(target);
+    bool calleeReadsPassive =
+      !callInfo || callInfo->mayReadPassiveSegment.contains(target);
     applyCallEffects(fn,
                      targetFunc->effects ? targetFunc->effects.get() : nullptr,
                      /*canImplicitTrap=*/false,
@@ -1079,7 +1082,8 @@ struct LLVMState {
                      sig.results,
                      /*isNonGenerative=*/targetFunc->funcAnnotations.idempotent,
                      calleeMayAllocate,
-                     calleeReadsTable);
+                     calleeReadsTable,
+                     calleeReadsPassive);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCall : OpaqueOpKind::Call;
     info.name = target;
@@ -1121,6 +1125,7 @@ struct LLVMState {
         it != wasmModule->indirectCallEffects.end()) {
       eff = it->second.get();
     }
+    bool calleeReadsPassive = !callInfo || callInfo->anyReadPassiveSegment;
     applyCallEffects(fn,
                      eff,
                      /*canImplicitTrap=*/true,
@@ -1128,7 +1133,8 @@ struct LLVMState {
                      sig.results,
                      /*isNonGenerative=*/false,
                      /*mayAllocate=*/true,
-                     /*readsTable=*/true);
+                     /*readsTable=*/true,
+                     calleeReadsPassive);
     OpaqueOpInfo info;
     info.kind =
       isReturn ? OpaqueOpKind::ReturnCallIndirect : OpaqueOpKind::CallIndirect;
@@ -1175,6 +1181,7 @@ struct LLVMState {
     // may refine willreturn below.
     (void)targetNonNull;
     bool calleeReadsTable = !callInfo || callInfo->anyCallIndirect;
+    bool calleeReadsPassive = !callInfo || callInfo->anyReadPassiveSegment;
     applyCallEffects(fn,
                      eff,
                      /*canImplicitTrap=*/true,
@@ -1182,7 +1189,8 @@ struct LLVMState {
                      sig.results,
                      /*isNonGenerative=*/false,
                      /*mayAllocate=*/true,
-                     calleeReadsTable);
+                     calleeReadsTable,
+                     calleeReadsPassive);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCallRef : OpaqueOpKind::CallRef;
     info.heapType = heapType;

@@ -51,6 +51,12 @@ struct ModuleCallInfo {
   std::unordered_set<Name> mayCallIndirect;
   // True if any defined function in the module contains a call_indirect.
   bool anyCallIndirect = false;
+  // Functions that may directly or transitively read passive data/elem
+  // segments (e.g. array.new_data/array.new_elem, which observe data.drop /
+  // elem.drop).
+  std::unordered_set<Name> mayReadPassiveSegment;
+  // True if any defined function in the module reads a passive segment.
+  bool anyReadPassiveSegment = false;
 };
 
 // Attempts to optimize |func| in |module| using LLVM 22.

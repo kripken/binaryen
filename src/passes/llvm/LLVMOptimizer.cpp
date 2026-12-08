@@ -1088,21 +1088,23 @@ bool inferIdempotent(const LLVMState& state,
             continue;
           case OpaqueOpKind::Call: {
             Function* targetFunc = state.wasmModule->getFunction(info.name);
-            bool readsTable =
+            bool readsUnmodeled =
               !state.callInfo ||
-              state.callInfo->mayCallIndirect.contains(info.name);
-            if (!readsTable &&
+              state.callInfo->mayCallIndirect.contains(info.name) ||
+              state.callInfo->mayReadPassiveSegment.contains(info.name);
+            if (!readsUnmodeled &&
                 isPureCallEffect(targetFunc->effects.get(), hasEH)) {
               continue;
             }
             return false;
           }
           case OpaqueOpKind::CallRef: {
-            bool readsTable =
-              !state.callInfo || state.callInfo->anyCallIndirect;
+            bool readsUnmodeled =
+              !state.callInfo || state.callInfo->anyCallIndirect ||
+              state.callInfo->anyReadPassiveSegment;
             auto itEff =
               state.wasmModule->indirectCallEffects.find(info.heapType);
-            if (!readsTable &&
+            if (!readsUnmodeled &&
                 itEff != state.wasmModule->indirectCallEffects.end() &&
                 isPureCallEffect(itEff->second.get(), hasEH)) {
               continue;

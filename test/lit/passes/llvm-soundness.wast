@@ -6,8 +6,10 @@
 
 (module
  (type $box (struct (field (mut i32))))
+ (type $bytes (array (mut i8)))
  (type $i32_fn (func (result i32)))
  (memory $mem 1 2)
+ (data $dseg "abcd")
  (table $tbl 2 funcref)
  (elem (i32.const 0) $ret-1 $ret-2)
  (global $g (mut i32) (i32.const 0))
@@ -111,5 +113,41 @@
   (local.set $a (call $indirect-wrapper))
   (table.set $tbl (i32.const 0) (ref.func $ret-2))
   (i32.add (local.get $a) (call $indirect-wrapper))
+ )
+
+ ;; 5. array.new_data/array.new_elem read passive segments and observe
+ ;; data.drop/elem.drop: helpers reading passive segments must NOT be marked
+ ;; @binaryen.idempotent and calls across data.drop must NOT be CSE'd.
+ ;; CHECK:      (func $call-indirect-across-table-set
+ ;; CHECK-NOT:  @binaryen.idempotent
+ ;; CHECK:      (func $read-passive-data
+ ;; TNH:        (func $call-indirect-across-table-set
+ ;; TNH-NOT:    @binaryen.idempotent
+ ;; TNH:        (func $read-passive-data
+ (func $read-passive-data (param $len i32) (result i32)
+  (array.get_u $bytes
+   (array.new_data $bytes $dseg (i32.const 0) (local.get $len))
+   (i32.const 0)
+  )
+ )
+ ;; CHECK-NOT:  @binaryen.idempotent
+ ;; CHECK:      (func $read-passive-data-wrapper
+ ;; TNH-NOT:    @binaryen.idempotent
+ ;; TNH:        (func $read-passive-data-wrapper
+ (func $read-passive-data-wrapper (param $len i32) (result i32)
+  (call $read-passive-data (local.get $len))
+ )
+ ;; CHECK:      (func $passive-data-across-drop
+ ;; CHECK:       (call $read-passive-data-wrapper
+ ;; CHECK:       (data.drop $dseg)
+ ;; CHECK:       (call $read-passive-data-wrapper
+ ;; TNH:        (func $passive-data-across-drop
+ ;; TNH:         (call $read-passive-data-wrapper
+ ;; TNH:         (call $read-passive-data-wrapper
+ (func $passive-data-across-drop (export "passive_data_across_drop") (param $len i32) (result i32)
+  (local $a i32)
+  (local.set $a (call $read-passive-data-wrapper (local.get $len)))
+  (data.drop $dseg)
+  (i32.add (local.get $a) (call $read-passive-data-wrapper (local.get $len)))
  )
 )
