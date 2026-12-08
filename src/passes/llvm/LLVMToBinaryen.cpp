@@ -1637,8 +1637,13 @@ struct Lifter {
     bool hasSignExt = state.wasmModule->features.hasSignExt();
     if (width <= 32) {
       if (width == 1) {
+        // Mask bit 0 first so callers passing unmasked i1 values (e.g. from
+        // arithmetic overflow intrinsics) never corrupt the sign extension.
         return builder.makeBinary(
-          SubInt32, builder.makeConst(Literal(int32_t(0))), expr);
+          SubInt32,
+          builder.makeConst(Literal(int32_t(0))),
+          builder.makeBinary(
+            AndInt32, expr, builder.makeConst(Literal(int32_t(1)))));
       }
       if (width == 8 && hasSignExt) {
         return builder.makeUnary(ExtendS8Int32, expr);
