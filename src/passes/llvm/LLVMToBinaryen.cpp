@@ -465,19 +465,50 @@ struct Lifter {
           return false;
         }
         auto* mi = llvm::cast<llvm::MemTransferInst>(call);
-        return !mi->isVolatile() &&
-               isSupportedLinearMemPtr(mi->getRawDest()->getType()) &&
-               isSupportedLinearMemPtr(mi->getRawSource()->getType()) &&
-               isSupportedScalarType(mi->getLength()->getType());
+        if (mi->isVolatile() ||
+            !isSupportedLinearMemPtr(mi->getRawDest()->getType()) ||
+            !isSupportedLinearMemPtr(mi->getRawSource()->getType()) ||
+            !isSupportedScalarType(mi->getLength()->getType()) ||
+            !mi->getLength()->getType()->isIntegerTy()) {
+          return false;
+        }
+        unsigned dstIdx =
+          linearMemIndex(mi->getRawDest()->getType()->getPointerAddressSpace());
+        unsigned srcIdx = linearMemIndex(
+          mi->getRawSource()->getType()->getPointerAddressSpace());
+        unsigned targetLenW =
+          (state.memories[dstIdx]->is64() && state.memories[srcIdx]->is64())
+            ? 64
+            : 32;
+        if (mi->getLength()->getType()->getIntegerBitWidth() > targetLenW) {
+          auto* ci = llvm::dyn_cast<llvm::ConstantInt>(mi->getLength());
+          if (!ci || ci->getValue().ugt(std::numeric_limits<uint32_t>::max())) {
+            return false;
+          }
+        }
+        return true;
       }
       case llvm::Intrinsic::memset: {
         if (!state.wasmModule->features.hasBulkMemory()) {
           return false;
         }
         auto* ms = llvm::cast<llvm::MemSetInst>(call);
-        return !ms->isVolatile() &&
-               isSupportedLinearMemPtr(ms->getRawDest()->getType()) &&
-               isSupportedScalarType(ms->getLength()->getType());
+        if (ms->isVolatile() ||
+            !isSupportedLinearMemPtr(ms->getRawDest()->getType()) ||
+            !isSupportedScalarType(ms->getLength()->getType()) ||
+            !ms->getLength()->getType()->isIntegerTy()) {
+          return false;
+        }
+        unsigned memIdx =
+          linearMemIndex(ms->getRawDest()->getType()->getPointerAddressSpace());
+        unsigned targetLenW = state.memories[memIdx]->is64() ? 64 : 32;
+        if (ms->getLength()->getType()->getIntegerBitWidth() > targetLenW) {
+          auto* ci = llvm::dyn_cast<llvm::ConstantInt>(ms->getLength());
+          if (!ci || ci->getValue().ugt(std::numeric_limits<uint32_t>::max())) {
+            return false;
+          }
+        }
+        return true;
       }
       case llvm::Intrinsic::assume:
       case llvm::Intrinsic::expect:
