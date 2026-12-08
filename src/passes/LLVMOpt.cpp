@@ -43,28 +43,42 @@ namespace {
 using InferredAnnotationsMap =
   std::unordered_map<Function*, LLVMBridge::InferredAnnotations>;
 
-// Computes the set of functions in |module| that may directly or transitively
-// allocate fresh GC/host/continuation/exception objects or perform indirect
-// calls (which may target allocators). Uses a fail-closed whitelist of known
-// non-allocating expressions so any newly added allocating opcode defaults to
-// conservatively marking the function as potentially allocating.
-std::unordered_set<Name> computeMayAllocateFuncs(Module* module) {
-  struct FuncAllocInfo {
+// Computes module-wide transitive call properties once in parallel before
+// function optimization:
+//  - mayAllocate: may directly or transitively allocate fresh GC/host/
+//    continuation/exception objects or perform indirect/imported calls (uses a
+//    fail-closed whitelist of known non-allocating expressions).
+//  - mayCallIndirect: may directly or transitively execute call_indirect
+//    (reading mutable table state not tracked by EffectAnalyzer).
+LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
+  struct FuncScanInfo {
     bool mayAllocate = false;
+    bool mayCallIndirect = false;
+    bool hasCallRef = false;
     std::vector<Name> callees;
   };
 
   struct Scanner
     : public PostWalker<Scanner, UnifiedExpressionVisitor<Scanner>> {
-    FuncAllocInfo& info;
-    explicit Scanner(FuncAllocInfo& info) : info(info) {}
+    FuncScanInfo& info;
+    explicit Scanner(FuncScanInfo& info) : info(info) {}
 
     void visitExpression(Expression* curr) {
-      if (info.mayAllocate) {
-        return;
-      }
       if (auto* call = curr->dynCast<Call>()) {
         info.callees.push_back(call->target);
+        return;
+      }
+      if (curr->is<CallIndirect>()) {
+        info.mayCallIndirect = true;
+        info.mayAllocate = true;
+        return;
+      }
+      if (curr->is<CallRef>()) {
+        info.hasCallRef = true;
+        info.mayAllocate = true;
+        return;
+      }
+      if (info.mayAllocate) {
         return;
       }
       switch (curr->_id) {
@@ -169,8 +183,8 @@ std::unordered_set<Name> computeMayAllocateFuncs(Module* module) {
     }
   };
 
-  ModuleUtils::ParallelFunctionAnalysis<FuncAllocInfo> analysis(
-    *module, [](Function* func, FuncAllocInfo& info) {
+  ModuleUtils::ParallelFunctionAnalysis<FuncScanInfo> analysis(
+    *module, [](Function* func, FuncScanInfo& info) {
       if (func->imported() || !func->body) {
         info.mayAllocate = true;
         return;
@@ -179,50 +193,62 @@ std::unordered_set<Name> computeMayAllocateFuncs(Module* module) {
       scanner.walk(func->body);
     });
 
-  std::unordered_set<Name> mayAllocate;
+  LLVMBridge::ModuleCallInfo result;
   std::unordered_map<Name, std::vector<Name>> callers;
-  std::vector<Name> worklist;
+  for (auto& [func, info] : analysis.map) {
+    if (info.mayCallIndirect) {
+      result.anyCallIndirect = true;
+    }
+    for (Name callee : info.callees) {
+      callers[callee].push_back(func->name);
+    }
+  }
+
+  auto propagate = [&](std::unordered_set<Name>& set) {
+    std::vector<Name> worklist(set.begin(), set.end());
+    while (!worklist.empty()) {
+      Name cur = worklist.back();
+      worklist.pop_back();
+      auto it = callers.find(cur);
+      if (it == callers.end()) {
+        continue;
+      }
+      for (Name caller : it->second) {
+        if (set.insert(caller).second) {
+          worklist.push_back(caller);
+        }
+      }
+    }
+  };
+
   for (auto& [func, info] : analysis.map) {
     if (info.mayAllocate) {
-      if (mayAllocate.insert(func->name).second) {
-        worklist.push_back(func->name);
-      }
-    } else {
-      for (Name callee : info.callees) {
-        callers[callee].push_back(func->name);
-      }
+      result.mayAllocate.insert(func->name);
+    }
+    if (func->imported() || !func->body || info.mayCallIndirect ||
+        (info.hasCallRef && result.anyCallIndirect)) {
+      result.mayCallIndirect.insert(func->name);
     }
   }
-  while (!worklist.empty()) {
-    Name cur = worklist.back();
-    worklist.pop_back();
-    auto it = callers.find(cur);
-    if (it == callers.end()) {
-      continue;
-    }
-    for (Name caller : it->second) {
-      if (mayAllocate.insert(caller).second) {
-        worklist.push_back(caller);
-      }
-    }
-  }
-  return mayAllocate;
+  propagate(result.mayAllocate);
+  propagate(result.mayCallIndirect);
+  return result;
 }
 
 struct LLVMOptFunc : public Pass {
   InferredAnnotationsMap* inferred;
-  const std::unordered_set<Name>* mayAllocateFuncs;
+  const LLVMBridge::ModuleCallInfo* callInfo;
 
   LLVMOptFunc(InferredAnnotationsMap* inferred,
-              const std::unordered_set<Name>* mayAllocateFuncs)
-    : inferred(inferred), mayAllocateFuncs(mayAllocateFuncs) {}
+              const LLVMBridge::ModuleCallInfo* callInfo)
+    : inferred(inferred), callInfo(callInfo) {}
 
   bool isFunctionParallel() override { return true; }
 
   bool invalidatesDWARF() override { return true; }
 
   std::unique_ptr<Pass> create() override {
-    return std::make_unique<LLVMOptFunc>(inferred, mayAllocateFuncs);
+    return std::make_unique<LLVMOptFunc>(inferred, callInfo);
   }
 
   void runOnFunction(Module* module, Function* func) override {
@@ -245,8 +271,8 @@ struct LLVMOptFunc : public Pass {
     }
 
     LLVMBridge::InferredAnnotations ann;
-    bool modified = LLVMBridge::optimizeFunction(
-      module, func, options, &ann, mayAllocateFuncs);
+    bool modified =
+      LLVMBridge::optimizeFunction(module, func, options, &ann, callInfo);
     inferred->at(func) = ann;
     if (!modified) {
       return;
@@ -325,7 +351,7 @@ struct LLVMOpt : public Pass {
       }
     }
 
-    std::unordered_set<Name> mayAllocateFuncs = computeMayAllocateFuncs(module);
+    LLVMBridge::ModuleCallInfo callInfo = computeModuleCallInfo(module);
 
     PassRunner runner(module, getPassOptions());
     runner.setIsNested(true);
@@ -335,7 +361,7 @@ struct LLVMOpt : public Pass {
       runner.add("discard-global-effects");
     }
     runner.add("generate-global-effects");
-    runner.add(std::make_unique<LLVMOptFunc>(&inferred, &mayAllocateFuncs));
+    runner.add(std::make_unique<LLVMOptFunc>(&inferred, &callInfo));
     if (!hadGlobalEffects) {
       runner.add("discard-global-effects");
     }

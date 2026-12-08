@@ -6,20 +6,23 @@
 
 (module
  (type $box (struct (field (mut i32))))
+ (type $i32_fn (func (result i32)))
  (memory $mem 1 2)
+ (table $tbl 2 funcref)
+ (elem (i32.const 0) $ret-1 $ret-2)
  (global $g (mut i32) (i32.const 0))
 
  ;; 1. FP16 loads and stores (bytes == 2, type == f32) must NOT be miscompiled
  ;; into 4-byte f32.load / f32.store.
- ;; CHECK-LABEL: (func $fp16-load-store
- ;; CHECK:        (f32.store_f16
- ;; CHECK:        (f32.load_f16
- ;; TNH-LABEL:   (func $fp16-load-store
- ;; TNH:          (f32.store_f16
- ;; TNH:          (f32.load_f16
- ;; CW-LABEL:    (func $fp16-load-store
- ;; CW:           (f32.store_f16
- ;; CW:           (f32.load_f16
+ ;; CHECK:      (func $fp16-load-store
+ ;; CHECK:       (f32.store_f16
+ ;; CHECK:       (f32.load_f16
+ ;; TNH:        (func $fp16-load-store
+ ;; TNH:         (f32.store_f16
+ ;; TNH:         (f32.load_f16
+ ;; CW:         (func $fp16-load-store
+ ;; CW:          (f32.store_f16
+ ;; CW:          (f32.load_f16
  (func $fp16-load-store (export "fp16_load_store") (param $p i32) (param $v f32) (result f32)
   (f32.store_f16 $mem (local.get $p) (local.get $v))
   (f32.load_f16 $mem (local.get $p))
@@ -28,12 +31,12 @@
  ;; 2. Under --traps-never-happen, a guarded trapping trunc must NOT be
  ;; speculated as a trapping trunc into a select (must become trunc_sat or stay
  ;; guarded).
- ;; CHECK-LABEL: (func $guarded-trunc-no-speculate-trap
- ;; CHECK:        (if (result i32)
- ;; CHECK:         (i32.trunc_f32_s
- ;; TNH-LABEL:   (func $guarded-trunc-no-speculate-trap
- ;; TNH-NOT:      i32.trunc_f32_s
- ;; TNH:          (i32.trunc_sat_f32_s
+ ;; CHECK:      (func $guarded-trunc-no-speculate-trap
+ ;; CHECK:       (if (result i32)
+ ;; CHECK:        (i32.trunc_f32_s
+ ;; TNH:        (func $guarded-trunc-no-speculate-trap
+ ;; TNH-NOT:     i32.trunc_f32_s
+ ;; TNH:         (i32.trunc_sat_f32_s
  (func $guarded-trunc-no-speculate-trap (export "guarded_trunc_no_speculate_trap") (param $c i32) (param $x f32) (result i32)
   (if (result i32) (local.get $c)
    (then (i32.trunc_f32_s (local.get $x)))
@@ -49,9 +52,9 @@
  (func $pure-zero (result i32)
   (i32.const 0)
  )
- ;; CHECK-LABEL: (func $return-call-preserves-gc-store
- ;; CHECK:        (struct.set $box 0
- ;; CHECK:        (return_call $pure-id-box
+ ;; CHECK:      (func $return-call-preserves-gc-store
+ ;; CHECK:       (struct.set $box 0
+ ;; CHECK:       (return_call $pure-id-box
  (func $return-call-preserves-gc-store (result (ref $box))
   (local $b (ref $box))
   (local.set $b (struct.new $box (i32.const 1)))
@@ -61,10 +64,10 @@
  (func $test-return-call-gc (export "test_return_call_gc") (result i32)
   (struct.get $box 0 (call $return-call-preserves-gc-store))
  )
- ;; CHECK-LABEL: (func $return-call-preserves-global-store
- ;; CHECK:        (global.set $g
- ;; CHECK:         (i32.const 42)
- ;; CHECK:        (return_call $pure-zero
+ ;; CHECK:      (func $return-call-preserves-global-store
+ ;; CHECK:       (global.set $g
+ ;; CHECK:        (i32.const 42)
+ ;; CHECK:       (return_call $pure-zero
  (func $return-call-preserves-global-store (export "return_call_preserves_global_store") (param $c i32) (result i32)
   (global.set $g (i32.const 42))
   (if (local.get $c)
@@ -77,5 +80,36 @@
  )
  (func $get-g (export "get_g") (result i32)
   (global.get $g)
+ )
+
+ ;; 4. call_indirect reads mutable table state: neither a direct call_indirect
+ ;; function nor a wrapper calling it may be marked @binaryen.idempotent, and
+ ;; calls across table.set must NOT be CSE'd under --closed-world.
+ (func $ret-1 (type $i32_fn) (result i32)
+  (i32.const 1)
+ )
+ ;; CW:         (func $ret-2
+ (func $ret-2 (type $i32_fn) (result i32)
+  (i32.const 2)
+ )
+ ;; CW-NOT:     @binaryen.idempotent
+ ;; CW:         (func $indirect-caller
+ (func $indirect-caller (result i32)
+  (call_indirect $tbl (type $i32_fn) (i32.const 0))
+ )
+ ;; CW-NOT:     @binaryen.idempotent
+ ;; CW:         (func $indirect-wrapper
+ (func $indirect-wrapper (result i32)
+  (call $indirect-caller)
+ )
+ ;; CW:         (func $call-indirect-across-table-set
+ ;; CW:          (call $indirect-wrapper)
+ ;; CW:          (table.set $tbl
+ ;; CW:          (call $indirect-wrapper)
+ (func $call-indirect-across-table-set (export "call_indirect_across_table_set") (result i32)
+  (local $a i32)
+  (local.set $a (call $indirect-wrapper))
+  (table.set $tbl (i32.const 0) (ref.func $ret-2))
+  (i32.add (local.get $a) (call $indirect-wrapper))
  )
 )

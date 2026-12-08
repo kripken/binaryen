@@ -242,7 +242,7 @@ struct RegionDriver {
   Module* module;
   Function* func;
   const PassOptions& options;
-  const std::unordered_set<Name>* mayAllocateFuncs;
+  const ModuleCallInfo* callInfo;
   Index origNumLocals;
   std::vector<Index> totalReads;
   std::unordered_map<Expression*, NodeSummary> summaries;
@@ -254,10 +254,10 @@ struct RegionDriver {
   RegionDriver(Module* module,
                Function* func,
                const PassOptions& options,
-               const std::unordered_set<Name>* mayAllocateFuncs,
+               const ModuleCallInfo* callInfo,
                FuncPreScan&& scan)
-    : module(module), func(func), options(options),
-      mayAllocateFuncs(mayAllocateFuncs), origNumLocals(func->getNumLocals()),
+    : module(module), func(func), options(options), callInfo(callInfo),
+      origNumLocals(func->getNumLocals()),
       totalReads(std::move(scan.totalReads)),
       summaries(std::move(scan.summaries)) {}
 
@@ -328,7 +328,7 @@ struct RegionDriver {
 
     llvm::LLVMContext ctx;
     llvm::Module llvmMod("byn_llvm_region", ctx);
-    LLVMState state(module, func, options, ctx, llvmMod, mayAllocateFuncs);
+    LLVMState state(module, func, options, ctx, llvmMod, callInfo);
     state.region = &reg;
 
     if (!lowerBinaryenToLLVM(state)) {
@@ -513,7 +513,7 @@ struct RegionDriver {
 bool optimizeTryTableRegions(Module* module,
                              Function* func,
                              const PassOptions& options,
-                             const std::unordered_set<Name>* mayAllocateFuncs) {
+                             const ModuleCallInfo* callInfo) {
   if (!func->body) {
     return false;
   }
@@ -527,8 +527,7 @@ bool optimizeTryTableRegions(Module* module,
 
   sanitizeOuterLabels(func->body);
 
-  RegionDriver driver(
-    module, func, options, mayAllocateFuncs, std::move(scan));
+  RegionDriver driver(module, func, options, callInfo, std::move(scan));
   std::vector<bool> assigned(func->getNumLocals(), false);
   for (Index i = 0; i < func->getNumParams(); ++i) {
     assigned[i] = true;
@@ -552,13 +551,13 @@ bool optimizeFunction(Module* module,
                       Function* func,
                       const PassOptions& options,
                       InferredAnnotations* outAnnotations,
-                      const std::unordered_set<Name>* mayAllocateFuncs) {
+                      const ModuleCallInfo* callInfo) {
   llvm::LLVMContext ctx;
   llvm::Module llvmMod("byn_llvm", ctx);
-  LLVMState state(module, func, options, ctx, llvmMod, mayAllocateFuncs);
+  LLVMState state(module, func, options, ctx, llvmMod, callInfo);
 
   if (!lowerBinaryenToLLVM(state)) {
-    return optimizeTryTableRegions(module, func, options, mayAllocateFuncs);
+    return optimizeTryTableRegions(module, func, options, callInfo);
   }
   if (!optimizeLLVMFunction(state, outAnnotations)) {
     return false;

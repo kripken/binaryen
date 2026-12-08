@@ -40,20 +40,31 @@ struct InferredAnnotations {
   bool idempotent = false;
 };
 
+// Module-wide transitive call properties computed once before parallel
+// function optimization to supplement Binaryen's EffectAnalyzer.
+struct ModuleCallInfo {
+  // Functions that may directly or transitively allocate fresh GC/host/
+  // continuation objects or perform indirect/imported calls.
+  std::unordered_set<Name> mayAllocate;
+  // Functions that may directly or transitively execute call_indirect
+  // (reading mutable table state not tracked by EffectAnalyzer).
+  std::unordered_set<Name> mayCallIndirect;
+  // True if any defined function in the module contains a call_indirect.
+  bool anyCallIndirect = false;
+};
+
 // Attempts to optimize |func| in |module| using LLVM 22.
 // Returns true if |func| was modified, or false if the function was skipped,
 // unchanged by LLVM, or bailed out safely.
 // If |outAnnotations| is non-null, populates any function annotations inferred
 // from the lowered/optimized LLVM IR (even if the function body was unchanged).
-// If |mayAllocateFuncs| is non-null, lists module functions that may directly
-// or transitively allocate fresh GC/host/continuation objects or perform
-// indirect calls; functions absent from the set are known non-allocating.
-bool optimizeFunction(
-  Module* module,
-  Function* func,
-  const PassOptions& options,
-  InferredAnnotations* outAnnotations = nullptr,
-  const std::unordered_set<Name>* mayAllocateFuncs = nullptr);
+// If |callInfo| is non-null, provides precomputed module-wide call properties;
+// when null, callers are treated conservatively.
+bool optimizeFunction(Module* module,
+                      Function* func,
+                      const PassOptions& options,
+                      InferredAnnotations* outAnnotations = nullptr,
+                      const ModuleCallInfo* callInfo = nullptr);
 
 } // namespace LLVMBridge
 

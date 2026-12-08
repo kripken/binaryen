@@ -470,19 +470,18 @@ struct LLVMState {
   llvm::DenseMap<const llvm::Function*, OpaqueOpInfo> opaqueOps;
   llvm::DenseMap<int, llvm::Function*> simpleOpaqueFuncs;
   std::unordered_map<std::string, llvm::Function*> namedOpaqueFuncs;
-  // Optional module-wide set of functions that may directly or transitively
-  // allocate fresh object identity (or call indirectly/imported). When null,
-  // conservatively assumes any callee may allocate.
-  const std::unordered_set<Name>* mayAllocateFuncs = nullptr;
+  // Optional module-wide call properties computed once before parallel
+  // optimization. When null, callers are treated conservatively.
+  const ModuleCallInfo* callInfo = nullptr;
 
   LLVMState(Module* wasmModule,
             Function* wasmFunc,
             const PassOptions& options,
             llvm::LLVMContext& ctx,
             llvm::Module& llvmMod,
-            const std::unordered_set<Name>* mayAllocateFuncs = nullptr)
+            const ModuleCallInfo* callInfo = nullptr)
     : wasmModule(wasmModule), wasmFunc(wasmFunc), options(options), ctx(ctx),
-      llvmMod(llvmMod), tbaa(ctx), mayAllocateFuncs(mayAllocateFuncs) {
+      llvmMod(llvmMod), tbaa(ctx), callInfo(callInfo) {
     for (size_t i = 0; i < wasmModule->memories.size(); ++i) {
       Memory* mem = wasmModule->memories[i].get();
       memories.push_back(mem);
@@ -1070,7 +1069,9 @@ struct LLVMState {
       fn->addRetAttr(llvm::Attribute::NonNull);
     }
     bool calleeMayAllocate =
-      !mayAllocateFuncs || mayAllocateFuncs->contains(target);
+      !callInfo || callInfo->mayAllocate.contains(target);
+    bool calleeReadsTable =
+      !callInfo || callInfo->mayCallIndirect.contains(target);
     applyCallEffects(fn,
                      targetFunc->effects ? targetFunc->effects.get() : nullptr,
                      /*canImplicitTrap=*/false,
@@ -1078,7 +1079,7 @@ struct LLVMState {
                      sig.results,
                      /*isNonGenerative=*/targetFunc->funcAnnotations.idempotent,
                      calleeMayAllocate,
-                     /*readsTable=*/false);
+                     calleeReadsTable);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCall : OpaqueOpKind::Call;
     info.name = target;
@@ -1173,6 +1174,7 @@ struct LLVMState {
     // Baseline declaration assumes target could be null; non-null call sites
     // may refine willreturn below.
     (void)targetNonNull;
+    bool calleeReadsTable = !callInfo || callInfo->anyCallIndirect;
     applyCallEffects(fn,
                      eff,
                      /*canImplicitTrap=*/true,
@@ -1180,7 +1182,7 @@ struct LLVMState {
                      sig.results,
                      /*isNonGenerative=*/false,
                      /*mayAllocate=*/true,
-                     /*readsTable=*/false);
+                     calleeReadsTable);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCallRef : OpaqueOpKind::CallRef;
     info.heapType = heapType;
