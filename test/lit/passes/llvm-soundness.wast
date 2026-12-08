@@ -9,6 +9,7 @@
  (type $bytes (array (mut i8)))
  (type $i32_fn (func (result i32)))
  (memory $mem 1 2)
+ (memory $smem 1 2 shared)
  (data $dseg "abcd")
  (table $tbl 2 funcref)
  (elem (i32.const 0) $ret-1 $ret-2)
@@ -149,5 +150,23 @@
   (local.set $a (call $read-passive-data-wrapper (local.get $len)))
   (data.drop $dseg)
   (i32.add (local.get $a) (call $read-passive-data-wrapper (local.get $len)))
+ )
+
+ ;; 6. Shared memory.size has SeqCst synchronization semantics: it must NOT be
+ ;; marked @binaryen.removable.if.unused and must NOT be hoisted out of loops.
+ ;; CHECK-NOT:  @binaryen.removable.if.unused
+ ;; CHECK:      (func $shared-mem-size
+ ;; TNH-NOT:    @binaryen.removable.if.unused
+ ;; TNH:        (func $shared-mem-size
+ (func $shared-mem-size (export "shared_mem_size") (result i32)
+  (memory.size $smem)
+ )
+ ;; CHECK:      (func $shared-mem-size-spin
+ ;; CHECK:       (loop $
+ ;; CHECK:        (memory.size $smem)
+ (func $shared-mem-size-spin (param $target i32)
+  (loop $lp
+   (br_if $lp (i32.lt_u (memory.size $smem) (local.get $target)))
+  )
  )
 )

@@ -810,10 +810,17 @@ struct LLVMState {
                                       "__byn.memory_size." + std::to_string(memIdx),
                                       &llvmMod);
     fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::NoSync);
+    if (!mem->shared) {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+      fn->setMemoryEffects(
+        llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Ref));
+    } else {
+      // Shared memory.size synchronizes (SeqCst) with memory.grow on other
+      // threads: omit NoSync and use unknown() so LLVM never hoists it out of
+      // spin loops or marks callers @binaryen.removable.if.unused.
+      fn->setMemoryEffects(llvm::MemoryEffects::unknown());
+    }
     fn->addFnAttr(llvm::Attribute::WillReturn);
-    fn->setMemoryEffects(
-      llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::Ref));
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::MemorySize;
     info.resultType = retWasmTy;
@@ -839,7 +846,9 @@ struct LLVMState {
                                       "__byn.memory_grow." + std::to_string(memIdx),
                                       &llvmMod);
     fn->addFnAttr(llvm::Attribute::NoUnwind);
-    fn->addFnAttr(llvm::Attribute::NoSync);
+    if (!mem->shared) {
+      fn->addFnAttr(llvm::Attribute::NoSync);
+    }
     fn->addFnAttr(llvm::Attribute::WillReturn);
     fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     OpaqueOpInfo info;
