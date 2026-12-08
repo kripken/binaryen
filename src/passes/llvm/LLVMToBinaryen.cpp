@@ -601,15 +601,16 @@ struct Lifter {
         return isSupportedSingleValueType(dstTy) &&
                isValueSupported(ce->getOperand(0));
       }
-      if (ce->getOpcode() == llvm::Instruction::PtrToInt ||
-          ce->getOpcode() == llvm::Instruction::IntToPtr) {
-        if (isSupportedRefPtr(ce->getOperand(0)->getType()) ||
-            isSupportedRefPtr(ce->getType()) ||
-            ce->getOperand(0)->getType()->isVectorTy() ||
-            ce->getType()->isVectorTy()) {
-          return false;
-        }
-        return isSupportedSingleValueType(ce->getType()) &&
+      if (ce->getOpcode() == llvm::Instruction::PtrToInt) {
+        return isSupportedLinearMemPtr(ce->getOperand(0)->getType()) &&
+               isSupportedScalarType(ce->getType()) &&
+               ce->getType()->isIntegerTy() &&
+               isValueSupported(ce->getOperand(0));
+      }
+      if (ce->getOpcode() == llvm::Instruction::IntToPtr) {
+        return isSupportedLinearMemPtr(ce->getType()) &&
+               isSupportedScalarType(ce->getOperand(0)->getType()) &&
+               ce->getOperand(0)->getType()->isIntegerTy() &&
                isValueSupported(ce->getOperand(0));
       }
     }
@@ -734,7 +735,7 @@ struct Lifter {
             auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(
               ee->getVectorOperand()->getType());
             if (!vt || !isSupportedVec128Type(vt) || !idx ||
-                idx->getZExtValue() >= vt->getNumElements()) {
+                idx->getValue().uge(vt->getNumElements())) {
               return false;
             }
             break;
@@ -744,7 +745,7 @@ struct Lifter {
             auto* idx = llvm::dyn_cast<llvm::ConstantInt>(ie->getOperand(2));
             auto* vt = llvm::dyn_cast<llvm::FixedVectorType>(ie->getType());
             if (!vt || !isSupportedVec128Type(vt) || !idx ||
-                idx->getZExtValue() >= vt->getNumElements()) {
+                idx->getValue().uge(vt->getNumElements())) {
               return false;
             }
             break;

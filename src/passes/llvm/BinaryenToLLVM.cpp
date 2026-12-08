@@ -1081,6 +1081,10 @@ struct Lowerer {
     if (isTerminated()) {
       return nullptr;
     }
+    if (!curr->tuple->type.isTuple()) {
+      // 1-element tuples collapse to their single scalar type in Binaryen IR.
+      return tup;
+    }
     return builder.CreateExtractValue(tup, curr->index);
   }
 
