@@ -1053,8 +1053,15 @@ struct Lifter {
               if (lub.noted()) {
                 changed |= setRefType(sel, lub.getLUB());
               }
-            } else if (llvm::isa<llvm::FreezeInst>(&inst) ||
-                       llvm::isa<llvm::BitCastInst>(&inst)) {
+            } else if (auto* fr = llvm::dyn_cast<llvm::FreezeInst>(&inst)) {
+              Type opTy = getRecoveredType(fr->getOperand(0));
+              if (opTy == Type::unreachable) {
+                opTy = Type(bottomHeapTypeForRefAddrSpace(
+                              fr->getType()->getPointerAddressSpace()),
+                            Nullable);
+              }
+              changed |= setRefType(fr, opTy);
+            } else if (llvm::isa<llvm::BitCastInst>(&inst)) {
               changed |= setRefType(&inst, getRecoveredType(inst.getOperand(0)));
             } else if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(&inst)) {
               Type t = getRecoveredTupleElemType(ev->getAggregateOperand(),
@@ -1207,7 +1214,14 @@ struct Lifter {
             } else if (llvm::isa<llvm::FreezeInst>(&inst)) {
               std::vector<Type> elems(n, Type::unreachable);
               for (unsigned i = 0; i < n; ++i) {
-                elems[i] = getRecoveredTupleElemType(inst.getOperand(0), i);
+                Type et = getRecoveredTupleElemType(inst.getOperand(0), i);
+                if (et == Type::unreachable &&
+                    isSupportedRefPtr(st->getElementType(i))) {
+                  et = Type(bottomHeapTypeForRefAddrSpace(
+                              st->getElementType(i)->getPointerAddressSpace()),
+                            Nullable);
+                }
+                elems[i] = et;
               }
               changed |= setStructTypes(&inst, elems);
             }
@@ -1228,9 +1242,9 @@ struct Lifter {
       if (llvm::isa<llvm::UndefValue>(v)) {
         return true;
       }
-      Type actual = getRecoveredType(v);
+      Type actual = getEffectiveWasmType(v);
       if (actual == Type::unreachable) {
-        return true;
+        return false;
       }
       // Match sanitizeLocalType: if !hasGC(), non-param locals widen to top
       // nullable, so check against sanitized local type when needed.
@@ -1249,13 +1263,20 @@ struct Lifter {
       if (llvm::isa<llvm::UndefValue>(agg)) {
         return true;
       }
+      auto* st = llvm::cast<llvm::StructType>(agg->getType());
       for (unsigned i = 0; i < expected.size(); ++i) {
         if (!expected[i].isRef()) {
           continue;
         }
+        if (auto* cs = llvm::dyn_cast<llvm::ConstantStruct>(agg);
+            cs && llvm::isa<llvm::UndefValue>(cs->getOperand(i))) {
+          continue;
+        }
         Type actual = getRecoveredTupleElemType(agg, i);
         if (actual == Type::unreachable) {
-          continue;
+          actual = Type(bottomHeapTypeForRefAddrSpace(
+                          st->getElementType(i)->getPointerAddressSpace()),
+                        Nullable);
         }
         actual = sanitizeLocalType(actual);
         if (!Type::isSubType(actual, expected[i])) {
@@ -3962,6 +3983,12 @@ struct Lifter {
         return builder.makeSelect(c, t, f);
       }
       case llvm::Instruction::Freeze:
+        if (isSupportedRefPtr(inst.getType()) &&
+            llvm::isa<llvm::UndefValue>(inst.getOperand(0))) {
+          // freeze poison/undef must produce a well-defined value, not trap.
+          return builder.makeRefNull(bottomHeapTypeForRefAddrSpace(
+            inst.getType()->getPointerAddressSpace()));
+        }
         return getVal(inst.getOperand(0));
       case llvm::Instruction::ExtractValue: {
         auto* ev = llvm::cast<llvm::ExtractValueInst>(&inst);
@@ -4931,7 +4958,20 @@ struct Lifter {
           } else if (llvm::isa<llvm::FreezeInst>(&inst)) {
             const llvm::Value* op0 = inst.getOperand(0);
             for (unsigned i = 0; i < n; ++i) {
-              if (locs[i] != kNoLocal && !isTupleElemUndef(op0, i)) {
+              if (locs[i] == kNoLocal) {
+                continue;
+              }
+              if (isTupleElemUndef(op0, i)) {
+                auto* elemTy = st->getElementType(i);
+                Expression* val =
+                  isSupportedRefPtr(elemTy)
+                    ? static_cast<Expression*>(builder.makeRefNull(
+                        bottomHeapTypeForRefAddrSpace(
+                          elemTy->getPointerAddressSpace())))
+                    : static_cast<Expression*>(builder.makeConst(
+                        Literal::makeZero(llvmValToWasmType(elemTy))));
+                wasmBlk->list.push_back(builder.makeLocalSet(locs[i], val));
+              } else {
                 wasmBlk->list.push_back(
                   builder.makeLocalSet(locs[i], getTupleElemVal(op0, i)));
               }
