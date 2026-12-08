@@ -13,6 +13,10 @@
  (type $i32_fn (func (result i32)))
  (memory $mem 1 2)
  (memory $smem 1 2 shared)
+ (memory $a:b 1 1)
+ (memory $c 1 1)
+ (memory $a 1 1)
+ (memory $b:c 1 1)
  (data $dseg "abcd")
  (table $tbl 2 funcref)
  (elem (i32.const 0) $ret-1 $ret-2)
@@ -357,5 +361,15 @@
     (br $lp)
    )
   )
+ )
+
+ ;; 23. Composite namedOpaqueFuncs keys must not collide when Wasm identifiers
+ ;; contain ':' (e.g. memory.copy $a:b $c vs memory.copy $a $b:c).
+ ;; CHECK:      (func $mem-copy-colon-names
+ ;; CHECK:       (memory.copy $a:b $c
+ ;; CHECK:       (memory.copy $a $b:c
+ (func $mem-copy-colon-names (export "mem_copy_colon_names") (param $n i32)
+  (memory.copy $a:b $c (i32.const 0) (i32.const 0) (local.get $n))
+  (memory.copy $a $b:c (i32.const 0) (i32.const 0) (local.get $n))
  )
 )

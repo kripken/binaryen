@@ -862,8 +862,16 @@ struct LLVMState {
     return fn;
   }
 
+  // Length-prefixes a Wasm Name in composite cache keys so identifiers
+  // containing ':' can never collide across adjacent name fields.
+  static std::string encodeKeyName(Name n) {
+    std::string s = n.toString();
+    return std::to_string(s.size()) + ":" + s;
+  }
+
   llvm::Function* getOrCreateMemoryCopyFunc(Name destMem, Name srcMem) {
-    std::string key = "mem_copy:" + destMem.toString() + ":" + srcMem.toString();
+    std::string key =
+      "mem_copy:" + encodeKeyName(destMem) + ":" + srcMem.toString();
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
@@ -918,7 +926,7 @@ struct LLVMState {
 
   llvm::Function* getOrCreateMemoryInitFunc(Name memName, Name segName) {
     std::string key =
-      "mem_init:" + memName.toString() + ":" + segName.toString();
+      "mem_init:" + encodeKeyName(memName) + ":" + segName.toString();
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
@@ -2220,7 +2228,7 @@ struct LLVMState {
 
   llvm::Function* getOrCreateTableCopyFunc(Name destTable, Name srcTable) {
     std::string key =
-      "table_copy:" + destTable.toString() + ":" + srcTable.toString();
+      "table_copy:" + encodeKeyName(destTable) + ":" + srcTable.toString();
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
@@ -2250,7 +2258,7 @@ struct LLVMState {
 
   llvm::Function* getOrCreateTableInitFunc(Name tableName, Name segName) {
     std::string key =
-      "table_init:" + tableName.toString() + ":" + segName.toString();
+      "table_init:" + encodeKeyName(tableName) + ":" + segName.toString();
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
