@@ -40,8 +40,15 @@ namespace wasm {
 
 namespace {
 
-using InferredAnnotationsMap =
-  std::unordered_map<Function*, LLVMBridge::InferredAnnotations>;
+struct FuncOptState {
+  LLVMBridge::InferredAnnotations ann;
+  bool modified = false;
+  Expression* savedBody = nullptr;
+  std::vector<Type> savedVars;
+  Index savedCost = 0;
+};
+
+using FuncOptStateMap = std::unordered_map<Function*, FuncOptState>;
 
 // Computes module-wide transitive call properties once in parallel before
 // function optimization:
@@ -55,6 +62,7 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
     bool mayAllocate = false;
     bool mayCallIndirect = false;
     bool mayReadPassiveSegment = false;
+    bool mayReturnCall = false;
     bool hasCallRef = false;
     std::vector<Name> callees;
   };
@@ -66,15 +74,24 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
 
     void visitExpression(Expression* curr) {
       if (auto* call = curr->dynCast<Call>()) {
+        if (call->isReturn) {
+          info.mayReturnCall = true;
+        }
         info.callees.push_back(call->target);
         return;
       }
-      if (curr->is<CallIndirect>()) {
+      if (auto* ci = curr->dynCast<CallIndirect>()) {
+        if (ci->isReturn) {
+          info.mayReturnCall = true;
+        }
         info.mayCallIndirect = true;
         info.mayAllocate = true;
         return;
       }
-      if (curr->is<CallRef>()) {
+      if (auto* cr = curr->dynCast<CallRef>()) {
+        if (cr->isReturn) {
+          info.mayReturnCall = true;
+        }
         info.hasCallRef = true;
         info.mayAllocate = true;
         return;
@@ -213,6 +230,9 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
     if (info.mayReadPassiveSegment) {
       result.anyReadPassiveSegment = true;
     }
+    if (info.mayReturnCall) {
+      result.anyReturnCall = true;
+    }
     for (Name callee : info.callees) {
       callers[callee].push_back(func->name);
     }
@@ -248,27 +268,32 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
          result.anyReadPassiveSegment)) {
       result.mayReadPassiveSegment.insert(func->name);
     }
+    if (func->imported() || !func->body || info.mayReturnCall ||
+        ((info.mayCallIndirect || info.hasCallRef) && result.anyReturnCall)) {
+      result.mayReturnCall.insert(func->name);
+    }
   }
   propagate(result.mayAllocate);
   propagate(result.mayCallIndirect);
   propagate(result.mayReadPassiveSegment);
+  propagate(result.mayReturnCall);
   return result;
 }
 
 struct LLVMOptFunc : public Pass {
-  InferredAnnotationsMap* inferred;
+  FuncOptStateMap* states;
   const LLVMBridge::ModuleCallInfo* callInfo;
 
-  LLVMOptFunc(InferredAnnotationsMap* inferred,
+  LLVMOptFunc(FuncOptStateMap* states,
               const LLVMBridge::ModuleCallInfo* callInfo)
-    : inferred(inferred), callInfo(callInfo) {}
+    : states(states), callInfo(callInfo) {}
 
   bool isFunctionParallel() override { return true; }
 
   bool invalidatesDWARF() override { return true; }
 
   std::unique_ptr<Pass> create() override {
-    return std::make_unique<LLVMOptFunc>(inferred, callInfo);
+    return std::make_unique<LLVMOptFunc>(states, callInfo);
   }
 
   void runOnFunction(Module* module, Function* func) override {
@@ -279,24 +304,47 @@ struct LLVMOptFunc : public Pass {
 
     const auto& options = getPassOptions();
     bool sizeGuard = options.arguments.contains("llvm-size-guard");
-    bool noCleanup = options.arguments.contains("llvm-no-cleanup");
+    auto& st = states->at(func);
 
-    Expression* savedBody = nullptr;
-    std::vector<Type> savedVars;
-    Index savedCost = 0;
     if (sizeGuard) {
-      savedBody = ExpressionManipulator::copy(func->body, *module);
-      savedVars = func->vars;
-      savedCost = CostAnalyzer(func->body).cost;
+      st.savedBody = ExpressionManipulator::copy(func->body, *module);
+      st.savedVars = func->vars;
+      st.savedCost = CostAnalyzer(func->body).cost;
     }
 
-    LLVMBridge::InferredAnnotations ann;
-    bool modified =
-      LLVMBridge::optimizeFunction(module, func, options, &ann, callInfo);
-    inferred->at(func) = ann;
-    if (!modified) {
+    st.modified =
+      LLVMBridge::optimizeFunction(module, func, options, &st.ann, callInfo);
+#endif
+  }
+};
+
+struct LLVMOptCleanup : public Pass {
+  FuncOptStateMap* states;
+
+  explicit LLVMOptCleanup(FuncOptStateMap* states) : states(states) {}
+
+  bool isFunctionParallel() override { return true; }
+
+  bool invalidatesDWARF() override { return true; }
+
+  std::unique_ptr<Pass> create() override {
+    return std::make_unique<LLVMOptCleanup>(states);
+  }
+
+  void runOnFunction(Module* module, Function* func) override {
+#ifdef BUILD_LLVM_OPT
+    if (func->imported()) {
       return;
     }
+
+    auto& st = states->at(func);
+    if (!st.modified) {
+      return;
+    }
+
+    const auto& options = getPassOptions();
+    bool sizeGuard = options.arguments.contains("llvm-size-guard");
+    bool noCleanup = options.arguments.contains("llvm-no-cleanup");
 
     if (!noCleanup) {
       PassRunner cleanupRunner(module, options);
@@ -329,9 +377,9 @@ struct LLVMOptFunc : public Pass {
 
     if (sizeGuard) {
       Index newCost = CostAnalyzer(func->body).cost;
-      if (newCost > savedCost) {
-        func->body = savedBody;
-        func->vars = std::move(savedVars);
+      if (newCost > st.savedCost) {
+        func->body = st.savedBody;
+        func->vars = std::move(st.savedVars);
       }
     }
 #endif
@@ -349,8 +397,8 @@ struct LLVMOpt : public Pass {
     Fatal() << "--llvm pass requires building Binaryen with "
                "-DBUILD_LLVM_OPT=ON";
 #else
-    // Track whether global effects were already populated so we only discard
-    // them afterward if we generated them solely for this pass.
+    // Track whether global effects were already populated so we restore them
+    // afterward only if the caller had them enabled.
     bool hadGlobalEffects = !module->indirectCallEffects.empty();
     if (!hadGlobalEffects) {
       for (auto& func : module->functions) {
@@ -361,13 +409,12 @@ struct LLVMOpt : public Pass {
       }
     }
 
-    // Pre-populate per-function slots so parallel LLVMOptFunc workers can record
-    // inferred annotations without mutating funcAnnotations concurrently with
-    // other threads' cleanup passes.
-    InferredAnnotationsMap inferred;
+    // Pre-populate per-function slots so parallel workers can record state and
+    // inferred annotations without racing on map structure or funcAnnotations.
+    FuncOptStateMap states;
     for (auto& func : module->functions) {
       if (!func->imported()) {
-        inferred.emplace(func.get(), LLVMBridge::InferredAnnotations{});
+        states.emplace(func.get(), FuncOptState{});
       }
     }
 
@@ -381,18 +428,23 @@ struct LLVMOpt : public Pass {
       runner.add("discard-global-effects");
     }
     runner.add("generate-global-effects");
-    runner.add(std::make_unique<LLVMOptFunc>(&inferred, &callInfo));
-    if (!hadGlobalEffects) {
-      runner.add("discard-global-effects");
+    runner.add(std::make_unique<LLVMOptFunc>(&states, &callInfo));
+    // Discard global effects before local Binaryen cleanup passes so cleanup
+    // (vacuum/simplify-locals) does not rely on GlobalEffects approximations
+    // (such as modeling tail-call cycles as traps rather than mayNotReturn).
+    runner.add("discard-global-effects");
+    runner.add(std::make_unique<LLVMOptCleanup>(&states));
+    if (hadGlobalEffects) {
+      runner.add("generate-global-effects");
     }
     runner.run();
 
     for (auto& func : module->functions) {
-      if (auto it = inferred.find(func.get()); it != inferred.end()) {
-        if (it->second.removableIfUnused) {
+      if (auto it = states.find(func.get()); it != states.end()) {
+        if (it->second.ann.removableIfUnused) {
           func->funcAnnotations.removableIfUnused = true;
         }
-        if (it->second.idempotent) {
+        if (it->second.ann.idempotent) {
           func->funcAnnotations.idempotent = true;
         }
       }

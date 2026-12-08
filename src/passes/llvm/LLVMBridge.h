@@ -57,6 +57,12 @@ struct ModuleCallInfo {
   std::unordered_set<Name> mayReadPassiveSegment;
   // True if any defined function in the module reads a passive segment.
   bool anyReadPassiveSegment = false;
+  // Functions that may directly or transitively execute a tail call
+  // (return_call / return_call_indirect / return_call_ref). With tail calls,
+  // recursive cycles can diverge without stack-overflow trapping.
+  std::unordered_set<Name> mayReturnCall;
+  // True if any defined function in the module executes a tail call.
+  bool anyReturnCall = false;
 };
 
 // Attempts to optimize |func| in |module| using LLVM 22.

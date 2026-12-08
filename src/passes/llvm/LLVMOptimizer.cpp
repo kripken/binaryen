@@ -1092,7 +1092,12 @@ bool inferIdempotent(const LLVMState& state,
               !state.callInfo ||
               state.callInfo->mayCallIndirect.contains(info.name) ||
               state.callInfo->mayReadPassiveSegment.contains(info.name);
-            if (!readsUnmodeled &&
+            bool mayTailCallDiverge =
+              state.wasmModule->features.hasTailCall() && targetFunc->effects &&
+              targetFunc->effects->trap &&
+              (!state.callInfo ||
+               state.callInfo->mayReturnCall.contains(info.name));
+            if (!readsUnmodeled && !mayTailCallDiverge &&
                 isPureCallEffect(targetFunc->effects.get(), hasEH)) {
               continue;
             }
@@ -1104,7 +1109,12 @@ bool inferIdempotent(const LLVMState& state,
               state.callInfo->anyReadPassiveSegment;
             auto itEff =
               state.wasmModule->indirectCallEffects.find(info.heapType);
-            if (!readsUnmodeled &&
+            bool mayTailCallDiverge =
+              state.wasmModule->features.hasTailCall() &&
+              itEff != state.wasmModule->indirectCallEffects.end() &&
+              itEff->second->trap &&
+              (!state.callInfo || state.callInfo->anyReturnCall);
+            if (!readsUnmodeled && !mayTailCallDiverge &&
                 itEff != state.wasmModule->indirectCallEffects.end() &&
                 isPureCallEffect(itEff->second.get(), hasEH)) {
               continue;

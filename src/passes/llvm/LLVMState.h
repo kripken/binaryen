@@ -994,7 +994,8 @@ struct LLVMState {
                         bool isNonGenerative,
                         bool mayAllocate,
                         bool readsTable,
-                        bool readsPassiveSegment) {
+                        bool readsPassiveSegment,
+                        bool mayReturnCall) {
     bool hasEH = wasmModule->features.hasExceptionHandling();
     if (isReturnCall) {
       fn->addFnAttr(llvm::Attribute::NoReturn);
@@ -1008,12 +1009,18 @@ struct LLVMState {
 
     bool mayThrow = hasEH && eff->throws();
     bool mayTrap = eff->trap || canImplicitTrap;
+    // GlobalEffects models call-graph cycles via eff->trap (assuming stack
+    // overflow), NOT eff->mayNotReturn. With tail calls enabled, a cycle that
+    // uses return_call* can diverge forever without trapping.
+    bool mayTailCallDiverge =
+      wasmModule->features.hasTailCall() && eff->trap && mayReturnCall;
     bool mayExitAbnormally =
       mayThrow || (mayTrap && !options.trapsNeverHappen);
     if (!mayExitAbnormally) {
       fn->addFnAttr(llvm::Attribute::NoUnwind);
     }
-    if (!isReturnCall && !eff->mayNotReturn && !mayExitAbnormally) {
+    if (!isReturnCall && !eff->mayNotReturn && !mayTailCallDiverge &&
+        !mayExitAbnormally) {
       fn->addFnAttr(llvm::Attribute::WillReturn);
     }
     if (!eff->hasSynchronization() && !eff->accessesSharedGlobalState()) {
@@ -1084,6 +1091,8 @@ struct LLVMState {
       !callInfo || callInfo->mayCallIndirect.contains(target);
     bool calleeReadsPassive =
       !callInfo || callInfo->mayReadPassiveSegment.contains(target);
+    bool calleeMayReturnCall =
+      !callInfo || callInfo->mayReturnCall.contains(target);
     applyCallEffects(fn,
                      targetFunc->effects ? targetFunc->effects.get() : nullptr,
                      /*canImplicitTrap=*/false,
@@ -1092,7 +1101,8 @@ struct LLVMState {
                      /*isNonGenerative=*/targetFunc->funcAnnotations.idempotent,
                      calleeMayAllocate,
                      calleeReadsTable,
-                     calleeReadsPassive);
+                     calleeReadsPassive,
+                     calleeMayReturnCall);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCall : OpaqueOpKind::Call;
     info.name = target;
@@ -1135,6 +1145,7 @@ struct LLVMState {
       eff = it->second.get();
     }
     bool calleeReadsPassive = !callInfo || callInfo->anyReadPassiveSegment;
+    bool calleeMayReturnCall = !callInfo || callInfo->anyReturnCall;
     applyCallEffects(fn,
                      eff,
                      /*canImplicitTrap=*/true,
@@ -1143,7 +1154,8 @@ struct LLVMState {
                      /*isNonGenerative=*/false,
                      /*mayAllocate=*/true,
                      /*readsTable=*/true,
-                     calleeReadsPassive);
+                     calleeReadsPassive,
+                     calleeMayReturnCall);
     OpaqueOpInfo info;
     info.kind =
       isReturn ? OpaqueOpKind::ReturnCallIndirect : OpaqueOpKind::CallIndirect;
@@ -1191,6 +1203,7 @@ struct LLVMState {
     (void)targetNonNull;
     bool calleeReadsTable = !callInfo || callInfo->anyCallIndirect;
     bool calleeReadsPassive = !callInfo || callInfo->anyReadPassiveSegment;
+    bool calleeMayReturnCall = !callInfo || callInfo->anyReturnCall;
     applyCallEffects(fn,
                      eff,
                      /*canImplicitTrap=*/true,
@@ -1199,7 +1212,8 @@ struct LLVMState {
                      /*isNonGenerative=*/false,
                      /*mayAllocate=*/true,
                      calleeReadsTable,
-                     calleeReadsPassive);
+                     calleeReadsPassive,
+                     calleeMayReturnCall);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCallRef : OpaqueOpKind::CallRef;
     info.heapType = heapType;

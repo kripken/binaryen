@@ -1015,10 +1015,15 @@ struct Lowerer {
         const auto* eff = it->second.get();
         bool hasEH = state.wasmModule->features.hasExceptionHandling();
         bool mayThrow = hasEH && eff->throws();
-        if (!eff->suspends && !eff->mayNotReturn &&
-            (!eff->trap || state.options.trapsNeverHappen) && !mayThrow) {
-          callInst->addFnAttr(llvm::Attribute::WillReturn);
+        bool mayTailCallDiverge =
+          state.wasmModule->features.hasTailCall() && eff->trap &&
+          (!state.callInfo || state.callInfo->anyReturnCall);
+        if (!eff->suspends && (!eff->trap || state.options.trapsNeverHappen) &&
+            !mayThrow) {
           callInst->addFnAttr(llvm::Attribute::NoUnwind);
+          if (!eff->mayNotReturn && !mayTailCallDiverge) {
+            callInst->addFnAttr(llvm::Attribute::WillReturn);
+          }
         }
       }
     }

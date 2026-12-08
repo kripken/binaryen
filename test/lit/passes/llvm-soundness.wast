@@ -198,4 +198,25 @@
  (func $call-throw-via-delegate (export "call_throw_via_delegate") (param $c i32)
   (drop (call $throw-via-delegate (local.get $c)))
  )
+
+ ;; 8. Infinite tail-call recursion can diverge without trapping even under
+ ;; --traps-never-happen: calls to tail-recursive callees must NOT be deleted
+ ;; or marked @binaryen.removable.if.unused / @binaryen.idempotent.
+ (func $tail-spin
+  (return_call $tail-spin)
+ )
+ ;; CHECK:      (func $tail-spin
+ ;; CHECK-NOT:  @binaryen.removable.if.unused
+ ;; CHECK-NOT:  @binaryen.idempotent
+ ;; CHECK:      (func $call-tail-spin
+ ;; CHECK:       (call $tail-spin)
+ ;; TNH:        (func $tail-spin
+ ;; TNH-NOT:    @binaryen.removable.if.unused
+ ;; TNH-NOT:    @binaryen.idempotent
+ ;; TNH:        (func $call-tail-spin
+ ;; TNH:         (call $tail-spin)
+ (func $call-tail-spin (result i32)
+  (call $tail-spin)
+  (i32.const 1)
+ )
 )
