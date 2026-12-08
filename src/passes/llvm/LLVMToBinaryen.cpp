@@ -1774,10 +1774,13 @@ struct Lifter {
         continue;
       }
       // Case 2: gep nuw i8, @__byn.mem.m, %idx  (or %idx = add nuw %b, C)
+      // Require %idx to match the memory address width so narrow signed GEP
+      // indices (e.g. i8/i16) or mismatched i64 indices fall back to lowerGEP.
       if (auto* gv = llvm::dyn_cast<llvm::GlobalVariable>(gep->getPointerOperand());
           gv && state.memGlobalToIdx.contains(gv) &&
           gep->getNumIndices() == 1 &&
-          gep->getSourceElementType()->isIntegerTy(8)) {
+          gep->getSourceElementType()->isIntegerTy(8) &&
+          gep->getOperand(1)->getType()->isIntegerTy(is64 ? 64 : 32)) {
         const llvm::Value* idx = gep->getOperand(1);
         if (auto* bo = llvm::dyn_cast<llvm::BinaryOperator>(idx);
             bo && bo->getOpcode() == llvm::Instruction::Add &&
