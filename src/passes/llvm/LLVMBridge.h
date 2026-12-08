@@ -63,6 +63,13 @@ struct ModuleCallInfo {
   std::unordered_set<Name> mayReturnCall;
   // True if any defined function in the module executes a tail call.
   bool anyReturnCall = false;
+  // Functions that may directly or transitively access a shared GC array via
+  // opcodes whose sharedness EffectAnalyzer does not track (array.store,
+  // string.new_*_array, string.encode_*).
+  std::unordered_set<Name> mayAccessSharedArray;
+  // True if any defined function in the module performs such a shared array
+  // access.
+  bool anyAccessSharedArray = false;
 };
 
 // Attempts to optimize |func| in |module| using LLVM 22.

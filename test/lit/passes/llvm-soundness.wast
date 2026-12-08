@@ -7,6 +7,7 @@
 (module
  (type $box (struct (field (mut i32))))
  (type $bytes (array (mut i8)))
+ (type $sbytes (shared (array (mut i8))))
  (type $s_i64 (shared (struct (field (mut i64)))))
  (type $s_eq (shared (struct (field (mut (ref null (shared eq)))))))
  (type $i32_fn (func (result i32)))
@@ -335,6 +336,26 @@
   (if (result i32) (local.get $c)
    (then (string.measure_wtf16 (local.get $x)))
    (else (i32.const 0))
+  )
+ )
+
+ ;; 20. Shared-array array.store must prevent NoSync on callees so calls to a
+ ;; helper writing a shared array are NOT hoisted/reordered across sync points.
+ (func $write-shared-array (param $a (ref $sbytes)) (param $v i32)
+  (i32.store (type $sbytes) (local.get $a) (i32.const 0) (local.get $v))
+ )
+ ;; CHECK:      (func $call-write-shared-array-loop
+ ;; CHECK:       (loop $
+ ;; CHECK:        (call $write-shared-array
+ (func $call-write-shared-array-loop (param $a (ref $sbytes)) (param $n i32)
+  (local $i i32)
+  (block $done
+   (loop $lp
+    (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+    (call $write-shared-array (local.get $a) (local.get $i))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br $lp)
+   )
   )
  )
 )

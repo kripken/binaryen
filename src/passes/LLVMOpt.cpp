@@ -63,6 +63,7 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
     bool mayCallIndirect = false;
     bool mayReadPassiveSegment = false;
     bool mayReturnCall = false;
+    bool mayAccessSharedArray = false;
     bool hasCallRef = false;
     std::vector<Name> callees;
   };
@@ -104,6 +105,30 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
       if (curr->is<MemoryInit>() || curr->is<TableInit>() ||
           curr->is<ArrayInitData>() || curr->is<ArrayInitElem>()) {
         info.mayReadPassiveSegment = true;
+        return;
+      }
+      if (auto* as = curr->dynCast<ArrayStore>()) {
+        if (as->ref->type.isRef() && !as->ref->type.isBottomRef() &&
+            as->ref->type.getHeapType().isShared()) {
+          info.mayAccessSharedArray = true;
+        }
+        return;
+      }
+      if (auto* sn = curr->dynCast<StringNew>()) {
+        if ((sn->op == StringNewLossyUTF8Array ||
+             sn->op == StringNewWTF16Array) &&
+            sn->ref->type.isRef() && !sn->ref->type.isBottomRef() &&
+            sn->ref->type.getHeapType().isShared()) {
+          info.mayAccessSharedArray = true;
+        }
+        info.mayAllocate = true;
+        return;
+      }
+      if (auto* se = curr->dynCast<StringEncode>()) {
+        if (se->array->type.isRef() && !se->array->type.isBottomRef() &&
+            se->array->type.getHeapType().isShared()) {
+          info.mayAccessSharedArray = true;
+        }
         return;
       }
       if (info.mayAllocate) {
@@ -233,6 +258,9 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
     if (info.mayReturnCall) {
       result.anyReturnCall = true;
     }
+    if (info.mayAccessSharedArray) {
+      result.anyAccessSharedArray = true;
+    }
     for (Name callee : info.callees) {
       callers[callee].push_back(func->name);
     }
@@ -272,11 +300,17 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
         ((info.mayCallIndirect || info.hasCallRef) && result.anyReturnCall)) {
       result.mayReturnCall.insert(func->name);
     }
+    if (func->imported() || !func->body || info.mayAccessSharedArray ||
+        ((info.mayCallIndirect || info.hasCallRef) &&
+         result.anyAccessSharedArray)) {
+      result.mayAccessSharedArray.insert(func->name);
+    }
   }
   propagate(result.mayAllocate);
   propagate(result.mayCallIndirect);
   propagate(result.mayReadPassiveSegment);
   propagate(result.mayReturnCall);
+  propagate(result.mayAccessSharedArray);
   return result;
 }
 
