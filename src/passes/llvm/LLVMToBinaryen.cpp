@@ -1067,10 +1067,12 @@ struct Lifter {
                 if (info.kind == OpaqueOpKind::StructGet) {
                   Type rTy = getRecoveredType(call->getArgOperand(0));
                   if (rTy.isRef() && !rTy.isBottomRef() &&
-                      rTy.getHeapType().isStruct()) {
-                    changed |= setRefType(
-                      call,
-                      rTy.getHeapType().getStruct().fields[info.fieldIdx].type);
+                      HeapType::isSubType(rTy.getHeapType(), info.heapType)) {
+                    Type fieldTy =
+                      rTy.getHeapType().getStruct().fields[info.fieldIdx].type;
+                    if (fieldTy.isRef()) {
+                      changed |= setRefType(call, fieldTy);
+                    }
                   } else if (rTy.isBottomRef() && info.resultType.isRef()) {
                     changed |= setRefType(
                       call,
@@ -1079,9 +1081,11 @@ struct Lifter {
                 } else if (info.kind == OpaqueOpKind::ArrayGet) {
                   Type rTy = getRecoveredType(call->getArgOperand(0));
                   if (rTy.isRef() && !rTy.isBottomRef() &&
-                      rTy.getHeapType().isArray()) {
-                    changed |= setRefType(
-                      call, rTy.getHeapType().getArray().element.type);
+                      HeapType::isSubType(rTy.getHeapType(), info.heapType)) {
+                    Type elemTy = rTy.getHeapType().getArray().element.type;
+                    if (elemTy.isRef()) {
+                      changed |= setRefType(call, elemTy);
+                    }
                   } else if (rTy.isBottomRef() && info.resultType.isRef()) {
                     changed |= setRefType(
                       call,
@@ -1089,7 +1093,8 @@ struct Lifter {
                   }
                 } else if (info.kind == OpaqueOpKind::RefGetDesc) {
                   Type rTy = getRecoveredType(call->getArgOperand(0));
-                  if (rTy.isRef() && !rTy.isBottomRef()) {
+                  if (rTy.isRef() && !rTy.isBottomRef() &&
+                      HeapType::isSubType(rTy.getHeapType(), info.heapType)) {
                     if (auto desc = rTy.getHeapType().getDescriptorType()) {
                       changed |= setRefType(
                         call, Type(*desc, NonNullable, rTy.getExactness()));
@@ -1112,25 +1117,29 @@ struct Lifter {
                            info.kind == OpaqueOpKind::StructCmpxchg) {
                   Type rTy = getRecoveredType(call->getArgOperand(0));
                   if (rTy.isRef() && !rTy.isBottomRef() &&
-                      rTy.getHeapType().isStruct()) {
-                    changed |= setRefType(
-                      call,
-                      rTy.getHeapType().getStruct().fields[info.fieldIdx].type);
+                      HeapType::isSubType(rTy.getHeapType(), info.heapType)) {
+                    Type fieldTy =
+                      rTy.getHeapType().getStruct().fields[info.fieldIdx].type;
+                    if (fieldTy.isRef()) {
+                      changed |= setRefType(call, fieldTy);
+                    }
                   }
                 } else if (info.kind == OpaqueOpKind::ArrayRMW ||
                            info.kind == OpaqueOpKind::ArrayCmpxchg) {
                   Type rTy = getRecoveredType(call->getArgOperand(0));
                   if (rTy.isRef() && !rTy.isBottomRef() &&
-                      rTy.getHeapType().isArray()) {
-                    changed |= setRefType(
-                      call, rTy.getHeapType().getArray().element.type);
+                      HeapType::isSubType(rTy.getHeapType(), info.heapType)) {
+                    Type elemTy = rTy.getHeapType().getArray().element.type;
+                    if (elemTy.isRef()) {
+                      changed |= setRefType(call, elemTy);
+                    }
                   }
                 } else if (info.kind == OpaqueOpKind::CallRef) {
                   const llvm::Value* tgt =
                     call->getArgOperand(call->arg_size() - 1);
                   Type tTy = getRecoveredType(tgt);
                   if (tTy.isRef() && !tTy.isBottomRef() &&
-                      tTy.getHeapType().isSignature()) {
+                      HeapType::isSubType(tTy.getHeapType(), info.heapType)) {
                     Type res = tTy.getHeapType().getSignature().results;
                     if (res.isRef()) {
                       changed |= setRefType(call, res);
