@@ -3181,26 +3181,34 @@ struct Lowerer {
           llvm::Intrinsic::fptoui_sat, {i64Ty, v->getType()}, {v});
       case TruncSFloat32ToInt32:
       case TruncSFloat64ToInt32:
-        if (state.options.trapsNeverHappen) {
-          return builder.CreateFPToSI(v, i32Ty);
+        if (state.options.trapsNeverHappen &&
+            state.wasmModule->features.hasTruncSat()) {
+          return builder.CreateIntrinsic(
+            llvm::Intrinsic::fptosi_sat, {i32Ty, v->getType()}, {v});
         }
         return builder.CreateCall(state.getOrCreateTruncFunc(curr->op), {v});
       case TruncUFloat32ToInt32:
       case TruncUFloat64ToInt32:
-        if (state.options.trapsNeverHappen) {
-          return builder.CreateFPToUI(v, i32Ty);
+        if (state.options.trapsNeverHappen &&
+            state.wasmModule->features.hasTruncSat()) {
+          return builder.CreateIntrinsic(
+            llvm::Intrinsic::fptoui_sat, {i32Ty, v->getType()}, {v});
         }
         return builder.CreateCall(state.getOrCreateTruncFunc(curr->op), {v});
       case TruncSFloat32ToInt64:
       case TruncSFloat64ToInt64:
-        if (state.options.trapsNeverHappen) {
-          return builder.CreateFPToSI(v, i64Ty);
+        if (state.options.trapsNeverHappen &&
+            state.wasmModule->features.hasTruncSat()) {
+          return builder.CreateIntrinsic(
+            llvm::Intrinsic::fptosi_sat, {i64Ty, v->getType()}, {v});
         }
         return builder.CreateCall(state.getOrCreateTruncFunc(curr->op), {v});
       case TruncUFloat32ToInt64:
       case TruncUFloat64ToInt64:
-        if (state.options.trapsNeverHappen) {
-          return builder.CreateFPToUI(v, i64Ty);
+        if (state.options.trapsNeverHappen &&
+            state.wasmModule->features.hasTruncSat()) {
+          return builder.CreateIntrinsic(
+            llvm::Intrinsic::fptoui_sat, {i64Ty, v->getType()}, {v});
         }
         return builder.CreateCall(state.getOrCreateTruncFunc(curr->op), {v});
       // Native SIMD unary ops.

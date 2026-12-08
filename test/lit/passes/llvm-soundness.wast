@@ -22,4 +22,20 @@
   (f32.store_f16 $mem (local.get $p) (local.get $v))
   (f32.load_f16 $mem (local.get $p))
  )
+
+ ;; 2. Under --traps-never-happen, a guarded trapping trunc must NOT be
+ ;; speculated as a trapping trunc into a select (must become trunc_sat or stay
+ ;; guarded).
+ ;; CHECK-LABEL: (func $guarded-trunc-no-speculate-trap
+ ;; CHECK:        (if (result i32)
+ ;; CHECK:         (i32.trunc_f32_s
+ ;; TNH-LABEL:   (func $guarded-trunc-no-speculate-trap
+ ;; TNH-NOT:      i32.trunc_f32_s
+ ;; TNH:          (i32.trunc_sat_f32_s
+ (func $guarded-trunc-no-speculate-trap (export "guarded_trunc_no_speculate_trap") (param $c i32) (param $x f32) (result i32)
+  (if (result i32) (local.get $c)
+   (then (i32.trunc_f32_s (local.get $x)))
+   (else (i32.const 0))
+  )
+ )
 )

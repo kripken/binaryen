@@ -667,14 +667,23 @@ struct Lifter {
           case llvm::Instruction::Trunc:
           case llvm::Instruction::ZExt:
           case llvm::Instruction::SExt:
-          case llvm::Instruction::FPToUI:
-          case llvm::Instruction::FPToSI:
           case llvm::Instruction::UIToFP:
           case llvm::Instruction::SIToFP:
           case llvm::Instruction::FPTrunc:
           case llvm::Instruction::FPExt:
           case llvm::Instruction::FCmp:
             if (inst.getType()->isVectorTy() ||
+                inst.getOperand(0)->getType()->isVectorTy()) {
+              return false;
+            }
+            break;
+          case llvm::Instruction::FPToUI:
+          case llvm::Instruction::FPToSI:
+            // LLVM's fptosi/fptoui return poison rather than trapping on NaN or
+            // out-of-range inputs and are speculatable; lifting to trapping
+            // Wasm trunc would introduce spurious traps, so require trunc_sat.
+            if (!state.wasmModule->features.hasTruncSat() ||
+                inst.getType()->isVectorTy() ||
                 inst.getOperand(0)->getType()->isVectorTy()) {
               return false;
             }
@@ -3830,11 +3839,13 @@ struct Lifter {
         bool dst64 = dstW > 32;
         UnaryOp op;
         if (isSigned) {
-          op = dst64 ? (src64 ? TruncSFloat64ToInt64 : TruncSFloat32ToInt64)
-                     : (src64 ? TruncSFloat64ToInt32 : TruncSFloat32ToInt32);
+          op = dst64
+                 ? (src64 ? TruncSatSFloat64ToInt64 : TruncSatSFloat32ToInt64)
+                 : (src64 ? TruncSatSFloat64ToInt32 : TruncSatSFloat32ToInt32);
         } else {
-          op = dst64 ? (src64 ? TruncUFloat64ToInt64 : TruncUFloat32ToInt64)
-                     : (src64 ? TruncUFloat64ToInt32 : TruncUFloat32ToInt32);
+          op = dst64
+                 ? (src64 ? TruncSatUFloat64ToInt64 : TruncSatUFloat32ToInt64)
+                 : (src64 ? TruncSatUFloat64ToInt32 : TruncSatUFloat32ToInt32);
         }
         return maskToWidth(builder.makeUnary(op, getVal(inst.getOperand(0))), dstW);
       }

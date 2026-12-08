@@ -753,6 +753,12 @@ struct LLVMState {
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, name, &llvmMod);
     fn->addFnAttr(llvm::Attribute::NoSync);
+    if (options.trapsNeverHappen) {
+      // Under --traps-never-happen, trunc calls can be DCE'd/CSE'd, but omit
+      // Speculatable so LLVM never hoists a trapping Wasm trunc above guards.
+      fn->addFnAttr(llvm::Attribute::NoUnwind);
+      fn->addFnAttr(llvm::Attribute::WillReturn);
+    }
     fn->setMemoryEffects(llvm::MemoryEffects::none());
     simpleOpaqueFuncs[key] = fn;
     OpaqueOpInfo info;
