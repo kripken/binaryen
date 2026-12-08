@@ -60,41 +60,61 @@ bool isReservedInternalLabel(Name name) {
 void sanitizeOuterLabels(Expression* root) {
   UniqueNameMapper::uniquify(root);
 
-  struct ReservedChecker
-    : public PostWalker<ReservedChecker,
-                        UnifiedExpressionVisitor<ReservedChecker>> {
-    bool found = false;
+  struct NameCollector
+    : public PostWalker<NameCollector,
+                        UnifiedExpressionVisitor<NameCollector>> {
+    std::unordered_set<Name> existingNames;
+    std::vector<Name> reservedDefs;
     void visitExpression(Expression* curr) {
-      if (found) {
-        return;
-      }
       BranchUtils::operateOnScopeNameDefs(curr, [&](Name& name) {
+        if (!name.is()) {
+          return;
+        }
+        existingNames.insert(name);
         if (isReservedInternalLabel(name)) {
-          found = true;
+          reservedDefs.push_back(name);
         }
       });
     }
-  } checker;
-  checker.walk(root);
-  if (!checker.found) {
+  } collector;
+  collector.walk(root);
+  if (collector.reservedDefs.empty()) {
     return;
+  }
+
+  // Allocate collision-free replacement names so renaming a reserved outer
+  // label (e.g. $block$0 -> $__orig_block$0) can never collide with an
+  // existing inner label of that name and lexically capture branches.
+  std::unordered_map<Name, Name> renameMap;
+  for (Name oldName : collector.reservedDefs) {
+    std::string base = "__orig_" + oldName.toString();
+    Name candidate(base);
+    unsigned suffix = 0;
+    while (collector.existingNames.contains(candidate) ||
+           isReservedInternalLabel(candidate)) {
+      candidate = Name(base + "_" + std::to_string(suffix++));
+    }
+    collector.existingNames.insert(candidate);
+    renameMap[oldName] = candidate;
   }
 
   struct ReservedRenamer
     : public PostWalker<ReservedRenamer,
                         UnifiedExpressionVisitor<ReservedRenamer>> {
+    const std::unordered_map<Name, Name>& renameMap;
+    explicit ReservedRenamer(const std::unordered_map<Name, Name>& renameMap)
+      : renameMap(renameMap) {}
     void visitExpression(Expression* curr) {
       auto rename = [&](Name& name) {
-        if (isReservedInternalLabel(name)) {
-          name = Name("__orig_" + name.toString());
+        if (auto it = renameMap.find(name); it != renameMap.end()) {
+          name = it->second;
         }
       };
       BranchUtils::operateOnScopeNameDefs(curr, rename);
       BranchUtils::operateOnScopeNameUses(curr, rename);
     }
-  } renamer;
+  } renamer(renameMap);
   renamer.walk(root);
-  UniqueNameMapper::uniquify(root);
 }
 
 struct NodeSummary {

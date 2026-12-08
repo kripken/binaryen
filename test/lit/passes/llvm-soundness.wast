@@ -219,4 +219,27 @@
   (call $tail-spin)
   (i32.const 1)
  )
+
+ ;; 9. sanitizeOuterLabels must NOT rename outer $block$0 to $__orig_block$0
+ ;; when an inner block is already named $__orig_block$0 (which would capture
+ ;; (br $block$0 42) and return 99 instead of 42!).
+ ;; CHECK:      (func $sanitize-outer-label-no-capture
+ ;; CHECK:       (i32.const 42)
+ (func $sanitize-outer-label-no-capture (export "sanitize_outer_label_no_capture") (param $x i32) (result i32)
+  (block $block$0 (result i32)
+   (drop
+    (block $__orig_block$0 (result i32)
+     (try_table (catch $exn $__orig_block$0)
+      (if (i32.ge_s (i32.add (local.get $x) (i32.mul (local.get $x) (i32.const 3))) (i32.const -1000000))
+       (then
+        (br $block$0 (i32.const 42))
+       )
+      )
+     )
+     (i32.const 0)
+    )
+   )
+   (i32.const 99)
+  )
+ )
 )
