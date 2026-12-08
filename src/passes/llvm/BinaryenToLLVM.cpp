@@ -486,9 +486,10 @@ struct Lowerer {
 
   bool isStaticMemOverflow(Memory* mem, uint64_t offset, uint32_t bytes) const {
     if (!mem->is64()) {
-      return offset + uint64_t(bytes) > 0x100000000ULL;
+      return offset > 0x100000000ULL - uint64_t(bytes);
     }
-    return offset > std::numeric_limits<uint64_t>::max() - (bytes - 1);
+    return bytes > 0 &&
+           offset > std::numeric_limits<uint64_t>::max() - (bytes - 1);
   }
 
   llvm::Value* emit(Expression* curr) {

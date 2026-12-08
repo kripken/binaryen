@@ -1900,7 +1900,7 @@ struct Lifter {
       }
     }
 
-    int64_t constOff = 0;
+    uint64_t constOff = 0;
     auto gti = llvm::gep_type_begin(gep);
     auto gte = llvm::gep_type_end(gep);
     for (unsigned opIdx = 1; gti != gte; ++gti, ++opIdx) {
@@ -1908,16 +1908,14 @@ struct Lifter {
       if (auto* st = gti.getStructTypeOrNull()) {
         unsigned field = static_cast<unsigned>(
           llvm::cast<llvm::ConstantInt>(idxVal)->getZExtValue());
-        constOff +=
-          static_cast<int64_t>(dl.getStructLayout(st)->getElementOffset(field));
+        constOff += dl.getStructLayout(st)->getElementOffset(field);
       } else {
-        int64_t elemSize =
-          static_cast<int64_t>(dl.getTypeAllocSize(gti.getIndexedType()));
+        uint64_t elemSize = dl.getTypeAllocSize(gti.getIndexedType());
         if (elemSize == 0) {
           continue;
         }
         if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(idxVal)) {
-          constOff += ci->getSExtValue() * elemSize;
+          constOff += static_cast<uint64_t>(ci->getSExtValue()) * elemSize;
         } else {
           unsigned idxW = idxVal->getType()->getIntegerBitWidth();
           Expression* idxExpr = getVal(idxVal);
@@ -4213,11 +4211,12 @@ struct Lifter {
           break;
         }
         if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&other)) {
-          if (isLinearMemAddrSpace(ld->getPointerAddressSpace()) &&
-              linearMemIndex(ld->getPointerAddressSpace()) == checkMemIdx) {
-            auto dp = decomposeMemPtr(ld->getPointerOperand(), checkMemIdx);
-            if (coversCheck(dp, memAccessBytes(ld->getType()))) {
-              elidedCheckMems.insert(call);
+          if (isLinearMemAddrSpace(ld->getPointerAddressSpace())) {
+            if (linearMemIndex(ld->getPointerAddressSpace()) == checkMemIdx) {
+              auto dp = decomposeMemPtr(ld->getPointerOperand(), checkMemIdx);
+              if (coversCheck(dp, memAccessBytes(ld->getType()))) {
+                elidedCheckMems.insert(call);
+              }
             }
             break;
           }
@@ -4306,13 +4305,6 @@ struct Lifter {
       if (auto* icmp = llvm::dyn_cast<llvm::ICmpInst>(user);
           icmp && deferredBranchICmps.contains(icmp)) {
         continue;
-      }
-      // Do not inline an add nuw used by a GEP (decomposeMemPtr looks through it).
-      if (inst.getOpcode() == llvm::Instruction::Add) {
-        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
-          (void)gep;
-          continue;
-        }
       }
       inlinedInsts.insert(&inst);
     }

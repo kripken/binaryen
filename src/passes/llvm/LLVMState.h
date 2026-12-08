@@ -989,7 +989,8 @@ struct LLVMState {
     }
     if (t.isRef()) {
       HeapType ht = t.getHeapType();
-      return ht.isFunction() || ht == HeapType::i31 || ht.isBottom();
+      return ht.isFunction() || ht.isMaybeShared(HeapType::i31) ||
+             ht.isBottom();
     }
     return false;
   }
@@ -2443,7 +2444,7 @@ struct LLVMState {
       fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     } else {
       fn->addFnAttr(llvm::Attribute::NoSync);
-      fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+      fn->addParamAttr(0, llvm::Attribute::ReadNone);
       fn->addParamAttr(1, llvm::Attribute::WriteOnly);
       fn->setMemoryEffects(
         llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Mod));

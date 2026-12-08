@@ -112,13 +112,7 @@ std::string buildFeatureString(FeatureSet features) {
   return out;
 }
 
-std::string getDefaultPipeline(const PassOptions& options,
-                               FeatureSet features) {
-  if (auto it = options.arguments.find("llvm-passes");
-      it != options.arguments.end() && !it->second.empty()) {
-    return it->second;
-  }
-
+bool shouldShrink(const PassOptions& options) {
   bool shrink = options.shrinkLevel > 0;
   if (auto it = options.arguments.find("llvm-opt-level");
       it != options.arguments.end()) {
@@ -128,6 +122,17 @@ std::string getDefaultPipeline(const PassOptions& options,
       shrink = false;
     }
   }
+  return shrink;
+}
+
+std::string getDefaultPipeline(const PassOptions& options,
+                               FeatureSet features) {
+  if (auto it = options.arguments.find("llvm-passes");
+      it != options.arguments.end() && !it->second.empty()) {
+    return it->second;
+  }
+
+  bool shrink = shouldShrink(options);
 
   // Curated middle-end pipeline tuned for Wasm:
   //  * Always uses no-switch-to-lookup so LLVM never fabricates constant
@@ -1267,7 +1272,7 @@ bool optimizeLLVMFunction(LLVMState& state,
   pto.LoopVectorization = false;
   pto.SLPVectorization = false;
   pto.LoopInterleaving = false;
-  pto.LoopUnrolling = (state.options.shrinkLevel == 0);
+  pto.LoopUnrolling = !shouldShrink(state.options);
 
   llvm::PassBuilder pb(tm.get(), pto);
   llvm::LoopAnalysisManager lam;
@@ -1304,7 +1309,9 @@ bool optimizeLLVMFunction(LLVMState& state,
   };
   std::string beforeOptIR = fingerprintIR();
 
+  static std::mutex errMutex;
   if (dumpIR) {
+    std::lock_guard<std::mutex> lock(errMutex);
     llvm::errs() << "; === LLVM IR before opt (" << state.wasmFunc->name.toString()
                  << ") ===\n"
                  << beforeOptIR;
@@ -1332,6 +1339,7 @@ bool optimizeLLVMFunction(LLVMState& state,
   std::string pipeline =
     getDefaultPipeline(state.options, state.wasmModule->features);
   if (auto parseErr = pb.parsePassPipeline(optFPM, pipeline)) {
+    std::lock_guard<std::mutex> lock(errMutex);
     llvm::errs() << "[llvm-opt] Failed to parse LLVM pass pipeline: "
                  << llvm::toString(std::move(parseErr)) << "\n";
     return false;
@@ -1342,15 +1350,22 @@ bool optimizeLLVMFunction(LLVMState& state,
 
   std::string afterOptIR = fingerprintIR();
   if (dumpIR) {
+    std::lock_guard<std::mutex> lock(errMutex);
     llvm::errs() << "; === LLVM IR after opt (" << state.wasmFunc->name.toString()
                  << ") ===\n"
                  << afterOptIR;
   }
 
 #ifndef NDEBUG
-  if (llvm::verifyFunction(*state.llvmFunc, &llvm::errs())) {
-    state.llvmFunc->print(llvm::errs());
-    WASM_UNREACHABLE("LLVM optimization produced invalid LLVM IR");
+  {
+    std::string verifyErr;
+    llvm::raw_string_ostream verifyOS(verifyErr);
+    if (llvm::verifyFunction(*state.llvmFunc, &verifyOS)) {
+      std::lock_guard<std::mutex> lock(errMutex);
+      llvm::errs() << verifyErr;
+      state.llvmFunc->print(llvm::errs());
+      WASM_UNREACHABLE("LLVM optimization produced invalid LLVM IR");
+    }
   }
 #endif
 
