@@ -1021,8 +1021,13 @@ struct LLVMState {
     bool mayAllocateIdentity = !isReturnCall && !isNonGenerative &&
                                mayAllocate &&
                                !isScalarNonIdentityType(resultType);
-    if (!eff->writesGlobalState() && !eff->readsMutableGlobalState() &&
-        !readsTable && !eff->hasSynchronization()) {
+    // A return_call returns control to our caller's caller, which can observe
+    // all prior writes to globals, linear memory, tables, and escaped/passed GC
+    // objects. Never give a return_call MemoryEffects::none() (which lets DSE
+    // delete stores preceding the trailing `unreachable`).
+    if (!isReturnCall && !eff->writesGlobalState() &&
+        !eff->readsMutableGlobalState() && !readsTable &&
+        !eff->hasSynchronization()) {
       if (mayAllocateIdentity) {
         fn->setMemoryEffects(
           llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
