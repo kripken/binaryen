@@ -372,4 +372,20 @@
   (memory.copy $a:b $c (i32.const 0) (i32.const 0) (local.get $n))
   (memory.copy $a $b:c (i32.const 0) (i32.const 0) (local.get $n))
  )
+
+ ;; 25. Callees executing `pause` must omit NoSync and use unknown() memory
+ ;; effects so calls to spin-wait pause helpers are NOT deleted.
+ ;; CHECK-NOT:  @binaryen.removable.if.unused
+ ;; CHECK-NOT:  @binaryen.idempotent
+ ;; CHECK:      (func $spin-pause
+ (func $spin-pause
+  (pause)
+ )
+ ;; CHECK-NOT:  @binaryen.removable.if.unused
+ ;; CHECK-NOT:  @binaryen.idempotent
+ ;; CHECK:      (func $call-spin-pause
+ ;; CHECK:       (call $spin-pause)
+ (func $call-spin-pause (export "call_spin_pause")
+  (call $spin-pause)
+ )
 )

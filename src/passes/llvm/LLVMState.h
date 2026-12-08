@@ -1004,7 +1004,8 @@ struct LLVMState {
                         bool readsTable,
                         bool readsPassiveSegment,
                         bool mayReturnCall,
-                        bool accessesSharedArray) {
+                        bool accessesSharedArray,
+                        bool mayPause) {
     bool hasEH = wasmModule->features.hasExceptionHandling();
     if (isReturnCall) {
       fn->addFnAttr(llvm::Attribute::NoReturn);
@@ -1033,7 +1034,7 @@ struct LLVMState {
       fn->addFnAttr(llvm::Attribute::WillReturn);
     }
     if (!eff->hasSynchronization() && !eff->accessesSharedGlobalState() &&
-        !accessesSharedArray) {
+        !accessesSharedArray && !mayPause) {
       fn->addFnAttr(llvm::Attribute::NoSync);
     }
 
@@ -1051,7 +1052,7 @@ struct LLVMState {
     // all prior writes to globals, linear memory, tables, and escaped/passed GC
     // objects. Never give a return_call MemoryEffects::none() (which lets DSE
     // delete stores preceding the trailing `unreachable`).
-    if (accessesSharedArray) {
+    if (accessesSharedArray || mayPause) {
       fn->setMemoryEffects(llvm::MemoryEffects::unknown());
     } else if (!isReturnCall && !eff->writesGlobalState() &&
                !eff->readsMutableGlobalState() && !readsTable &&
@@ -1107,6 +1108,7 @@ struct LLVMState {
       !callInfo || callInfo->mayReturnCall.contains(target);
     bool calleeAccessesSharedArray =
       !callInfo || callInfo->mayAccessSharedArray.contains(target);
+    bool calleeMayPause = !callInfo || callInfo->mayPause.contains(target);
     applyCallEffects(fn,
                      targetFunc->effects ? targetFunc->effects.get() : nullptr,
                      /*canImplicitTrap=*/false,
@@ -1117,7 +1119,8 @@ struct LLVMState {
                      calleeReadsTable,
                      calleeReadsPassive,
                      calleeMayReturnCall,
-                     calleeAccessesSharedArray);
+                     calleeAccessesSharedArray,
+                     calleeMayPause);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCall : OpaqueOpKind::Call;
     info.name = target;
@@ -1163,6 +1166,7 @@ struct LLVMState {
     bool calleeMayReturnCall = !callInfo || callInfo->anyReturnCall;
     bool calleeAccessesSharedArray =
       !callInfo || callInfo->anyAccessSharedArray;
+    bool calleeMayPause = !callInfo || callInfo->anyPause;
     applyCallEffects(fn,
                      eff,
                      /*canImplicitTrap=*/true,
@@ -1173,7 +1177,8 @@ struct LLVMState {
                      /*readsTable=*/true,
                      calleeReadsPassive,
                      calleeMayReturnCall,
-                     calleeAccessesSharedArray);
+                     calleeAccessesSharedArray,
+                     calleeMayPause);
     OpaqueOpInfo info;
     info.kind =
       isReturn ? OpaqueOpKind::ReturnCallIndirect : OpaqueOpKind::CallIndirect;
@@ -1224,6 +1229,7 @@ struct LLVMState {
     bool calleeMayReturnCall = !callInfo || callInfo->anyReturnCall;
     bool calleeAccessesSharedArray =
       !callInfo || callInfo->anyAccessSharedArray;
+    bool calleeMayPause = !callInfo || callInfo->anyPause;
     applyCallEffects(fn,
                      eff,
                      /*canImplicitTrap=*/true,
@@ -1234,7 +1240,8 @@ struct LLVMState {
                      calleeReadsTable,
                      calleeReadsPassive,
                      calleeMayReturnCall,
-                     calleeAccessesSharedArray);
+                     calleeAccessesSharedArray,
+                     calleeMayPause);
     OpaqueOpInfo info;
     info.kind = isReturn ? OpaqueOpKind::ReturnCallRef : OpaqueOpKind::CallRef;
     info.heapType = heapType;

@@ -66,6 +66,7 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
     bool mayReadPassiveSegment = false;
     bool mayReturnCall = false;
     bool mayAccessSharedArray = false;
+    bool mayPause = false;
     bool hasCallRef = false;
     std::vector<Name> callees;
   };
@@ -131,6 +132,10 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
             se->array->type.getHeapType().isShared()) {
           info.mayAccessSharedArray = true;
         }
+        return;
+      }
+      if (curr->is<Pause>()) {
+        info.mayPause = true;
         return;
       }
       if (info.mayAllocate) {
@@ -263,6 +268,9 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
     if (info.mayAccessSharedArray) {
       result.anyAccessSharedArray = true;
     }
+    if (info.mayPause) {
+      result.anyPause = true;
+    }
     for (Name callee : info.callees) {
       callers[callee].push_back(func->name);
     }
@@ -307,12 +315,17 @@ LLVMBridge::ModuleCallInfo computeModuleCallInfo(Module* module) {
          result.anyAccessSharedArray)) {
       result.mayAccessSharedArray.insert(func->name);
     }
+    if (func->imported() || !func->body || info.mayPause ||
+        ((info.mayCallIndirect || info.hasCallRef) && result.anyPause)) {
+      result.mayPause.insert(func->name);
+    }
   }
   propagate(result.mayAllocate);
   propagate(result.mayCallIndirect);
   propagate(result.mayReadPassiveSegment);
   propagate(result.mayReturnCall);
   propagate(result.mayAccessSharedArray);
+  propagate(result.mayPause);
   return result;
 }
 

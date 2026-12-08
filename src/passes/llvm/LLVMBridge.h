@@ -70,6 +70,11 @@ struct ModuleCallInfo {
   // True if any defined function in the module performs such a shared array
   // access.
   bool anyAccessSharedArray = false;
+  // Functions that may directly or transitively execute `pause` (which
+  // EffectAnalyzer models via branchesOut rather than synchronization/writes).
+  std::unordered_set<Name> mayPause;
+  // True if any defined function in the module executes `pause`.
+  bool anyPause = false;
 };
 
 // Attempts to optimize |func| in |module| using LLVM 22.

@@ -1092,7 +1092,8 @@ bool inferIdempotent(const LLVMState& state,
               !state.callInfo ||
               state.callInfo->mayCallIndirect.contains(info.name) ||
               state.callInfo->mayReadPassiveSegment.contains(info.name) ||
-              state.callInfo->mayAccessSharedArray.contains(info.name);
+              state.callInfo->mayAccessSharedArray.contains(info.name) ||
+              state.callInfo->mayPause.contains(info.name);
             bool mayTailCallDiverge =
               state.wasmModule->features.hasTailCall() && targetFunc->effects &&
               targetFunc->effects->trap &&
@@ -1108,7 +1109,7 @@ bool inferIdempotent(const LLVMState& state,
             bool readsUnmodeled =
               !state.callInfo || state.callInfo->anyCallIndirect ||
               state.callInfo->anyReadPassiveSegment ||
-              state.callInfo->anyAccessSharedArray;
+              state.callInfo->anyAccessSharedArray || state.callInfo->anyPause;
             auto itEff =
               state.wasmModule->indirectCallEffects.find(info.heapType);
             bool mayTailCallDiverge =
