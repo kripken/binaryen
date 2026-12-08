@@ -448,10 +448,12 @@ struct Lifter {
       case llvm::Intrinsic::minimumnum:
       case llvm::Intrinsic::maximumnum:
       case llvm::Intrinsic::copysign:
-      case llvm::Intrinsic::fptosi_sat:
-      case llvm::Intrinsic::fptoui_sat:
       case llvm::Intrinsic::fmuladd:
         return isSupportedScalarType(ty);
+      case llvm::Intrinsic::fptosi_sat:
+      case llvm::Intrinsic::fptoui_sat:
+        return state.wasmModule->features.hasTruncSat() &&
+               isSupportedScalarType(ty);
       case llvm::Intrinsic::uadd_with_overflow:
       case llvm::Intrinsic::sadd_with_overflow:
       case llvm::Intrinsic::usub_with_overflow:
