@@ -7,6 +7,8 @@
 (module
  (type $box (struct (field (mut i32))))
  (type $bytes (array (mut i8)))
+ (type $s_i64 (shared (struct (field (mut i64)))))
+ (type $s_eq (shared (struct (field (mut (ref null (shared eq)))))))
  (type $i32_fn (func (result i32)))
  (memory $mem 1 2)
  (memory $smem 1 2 shared)
@@ -292,5 +294,18 @@
  (func $atomic-wait-before-unreachable (param $p i32)
   (drop (memory.atomic.wait32 $smem (local.get $p) (i32.const 0) (i64.const -1)))
   (unreachable)
+ )
+
+ ;; 12a. struct.wait supports i64 and (ref null (shared eq)) expected fields,
+ ;; not just i32.
+ ;; CHECK:      (func $struct-wait-i64
+ ;; CHECK:       (struct.wait $s_i64 0
+ (func $struct-wait-i64 (param $s (ref $s_i64)) (param $wq (ref (shared waitqueue))) (param $exp i64) (result i32)
+  (struct.wait $s_i64 0 (local.get $s) (local.get $wq) (local.get $exp) (i64.const 0))
+ )
+ ;; CHECK:      (func $struct-wait-ref
+ ;; CHECK:       (struct.wait $s_eq 0
+ (func $struct-wait-ref (param $s (ref $s_eq)) (param $wq (ref (shared waitqueue))) (param $exp (ref null (shared eq))) (result i32)
+  (struct.wait $s_eq 0 (local.get $s) (local.get $wq) (local.get $exp) (i64.const 0))
  )
 )

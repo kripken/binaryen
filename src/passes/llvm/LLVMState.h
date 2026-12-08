@@ -3093,13 +3093,17 @@ struct LLVMState {
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
+    Type fieldTy = ht.getStruct().fields[fieldIdx].type;
+    Type expectedTy = fieldTy.isRef()
+                        ? Type(HeapTypes::eq.getBasic(Shared), Nullable)
+                        : fieldTy;
     Type wqTy(HeapTypes::sharedWaitqueue, Nullable);
     auto* i32Ty = llvm::Type::getInt32Ty(ctx);
     auto* fnTy = llvm::FunctionType::get(
       i32Ty,
       {toLLVMType(Type(ht, Nullable)),
        toLLVMType(wqTy),
-       i32Ty,
+       toLLVMType(expectedTy),
        llvm::Type::getInt64Ty(ctx)},
       false);
     auto* fn = llvm::Function::Create(
@@ -3109,6 +3113,7 @@ struct LLVMState {
     info.kind = OpaqueOpKind::StructWait;
     info.heapType = ht;
     info.fieldIdx = fieldIdx;
+    info.targetType = expectedTy;
     info.resultType = Type::i32;
     namedOpaqueFuncs[key] = fn;
     opaqueOps[fn] = info;

@@ -1577,7 +1577,9 @@ struct Lifter {
           case OpaqueOpKind::StructWait:
             if (!checkSub(call->getArgOperand(0), Type(info.heapType, Nullable)) ||
                 !checkSub(call->getArgOperand(1),
-                          Type(HeapTypes::sharedWaitqueue, Nullable))) {
+                          Type(HeapTypes::sharedWaitqueue, Nullable)) ||
+                (info.targetType.isRef() &&
+                 !checkSub(call->getArgOperand(2), info.targetType))) {
               return false;
             }
             break;
