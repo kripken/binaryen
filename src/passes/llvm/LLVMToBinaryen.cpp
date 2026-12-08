@@ -5108,20 +5108,32 @@ struct Lifter {
                             UnifiedExpressionVisitor<LabelPrefixer>> {
         const std::string& prefix;
         const std::unordered_set<Name>& reserved;
+        bool collided = false;
         LabelPrefixer(const std::string& prefix,
                       const std::unordered_set<Name>& reserved)
           : prefix(prefix), reserved(reserved) {}
         void visitExpression(Expression* curr) {
-          auto rename = [&](Name& name) {
+          BranchUtils::operateOnScopeNameDefs(curr, [&](Name& name) {
+            if (!name.is()) {
+              return;
+            }
+            if (reserved.contains(name)) {
+              collided = true;
+              return;
+            }
+            name = Name(prefix + name.toString());
+          });
+          BranchUtils::operateOnScopeNameUses(curr, [&](Name& name) {
             if (name.is() && !reserved.contains(name)) {
               name = Name(prefix + name.toString());
             }
-          };
-          BranchUtils::operateOnScopeNameDefs(curr, rename);
-          BranchUtils::operateOnScopeNameUses(curr, rename);
+          });
         }
       } prefixer(state.region->labelPrefix, reservedNames);
       prefixer.walk(newBody);
+      if (prefixer.collided) {
+        return false;
+      }
 
       Type regRes = state.region->resultType;
       if (usedRegionExitLabel) {

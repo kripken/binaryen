@@ -51,12 +51,13 @@ bool isReservedInternalLabel(Name name) {
   }
   std::string s = name.toString();
   return startsWith(s, "block$") || startsWith(s, "shape$") ||
-         startsWith(s, "llvm_sw_") || startsWith(s, "__byn_r");
+         startsWith(s, "switch$") || startsWith(s, "llvm_sw_") ||
+         startsWith(s, "__llvm_desc_") || startsWith(s, "__byn_r");
 }
 
 // Ensures every existing label in |root| is unique and cannot collide with
-// Relooper/region-generated labels (`block$...`, `shape$...`, `llvm_sw_...`,
-// `__byn_r...`).
+// Relooper/region-generated labels (`block$...`, `shape$...`, `switch$...`,
+// `llvm_sw_...`, `__llvm_desc_...`, `__byn_r...`).
 void sanitizeOuterLabels(Expression* root) {
   UniqueNameMapper::uniquify(root);
 

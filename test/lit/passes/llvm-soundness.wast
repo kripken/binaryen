@@ -242,4 +242,43 @@
    (i32.const 99)
   )
  )
+
+ ;; 10. Outer labels named $switch$... / $__llvm_desc_... inside a TryTable
+ ;; function must be sanitized so Relooper switch blocks never collide with
+ ;; outer labels.
+ ;; CHECK:      (func $switch-label-no-collide
+ (func $switch-label-no-collide (export "switch_label_no_collide") (param $x i32) (result i32)
+  (local $r i32)
+  (block $switch$1$default (result i32)
+   (block $switch$1$leave
+    (block $catch (result i32)
+     (try_table (catch $exn $catch)
+      (block $d
+       (block $c3
+        (block $c2
+         (block $c1
+          (block $c0
+           (br_table $c0 $c1 $c2 $c3 $d (local.get $x))
+          )
+          (local.set $r (i32.const 10))
+          (br $d)
+         )
+         (local.set $r (i32.const 20))
+         (br $d)
+        )
+        (local.set $r (i32.const 30))
+        (br $d)
+       )
+       (local.set $r (i32.const 40))
+       (br $switch$1$default (i32.add (local.get $r) (i32.const 7)))
+      )
+      (br $switch$1$leave)
+     )
+     (unreachable)
+    )
+    (return)
+   )
+   (local.get $r)
+  )
+ )
 )
