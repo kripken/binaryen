@@ -589,13 +589,13 @@ bool isOnlyFreshLocalObject(const llvm::Value* root,
       worklist.push_back(fr->getOperand(0));
     } else if (llvm::isa<llvm::AllocaInst>(v)) {
       continue;
-    } else if (llvm::isa<llvm::ConstantPointerNull>(v)) {
+    } else if (llvm::isa<llvm::ConstantPointerNull>(v) ||
+               llvm::isa<llvm::UndefValue>(v)) {
+      // Covers PoisonValue as well. When !allowNull (e.g. raw stack loads/
+      // stores), reject null/undef/poison pointers conservatively.
       if (!allowNull) {
         return false;
       }
-    } else if (llvm::isa<llvm::UndefValue>(v)) {
-      // Covers PoisonValue as well.
-      continue;
     } else if (auto* cb = llvm::dyn_cast<llvm::CallBase>(v)) {
       const llvm::Function* callee = cb->getCalledFunction();
       if (!callee) {
@@ -675,7 +675,8 @@ bool inferRemovableIfUnused(const LLVMState& state,
         if (si->isAtomic() || si->isVolatile()) {
           return false;
         }
-        if (!isOnlyFreshLocalObject(
+        if (si->getPointerAddressSpace() != 0 ||
+            !isOnlyFreshLocalObject(
               si->getPointerOperand(), state, /*allowNull=*/false)) {
           return false;
         }
@@ -1046,8 +1047,9 @@ bool inferIdempotent(const LLVMState& state,
           return false;
         }
         if (isImmutableWasmGlobalLoad(li, state) ||
-            isOnlyFreshLocalObject(
-              li->getPointerOperand(), state, /*allowNull=*/false)) {
+            (li->getPointerAddressSpace() == 0 &&
+             isOnlyFreshLocalObject(
+               li->getPointerOperand(), state, /*allowNull=*/false))) {
           continue;
         }
         return false;
@@ -1056,7 +1058,8 @@ bool inferIdempotent(const LLVMState& state,
         if (si->isAtomic() || si->isVolatile()) {
           return false;
         }
-        if (!isOnlyFreshLocalObject(
+        if (si->getPointerAddressSpace() != 0 ||
+            !isOnlyFreshLocalObject(
               si->getPointerOperand(), state, /*allowNull=*/false)) {
           return false;
         }
@@ -1351,7 +1354,7 @@ bool optimizeLLVMFunction(LLVMState& state,
   }
 #endif
 
-  if (outAnnotations) {
+  if (outAnnotations && !state.region) {
     outAnnotations->removableIfUnused = inferRemovableIfUnused(state, fam);
     outAnnotations->idempotent = inferIdempotent(state, fam);
   }
