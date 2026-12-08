@@ -1006,7 +1006,7 @@ struct LLVMState {
       return;
     }
 
-    bool mayThrow = hasEH && eff->throws_;
+    bool mayThrow = hasEH && eff->throws();
     bool mayTrap = eff->trap || canImplicitTrap;
     bool mayExitAbnormally =
       mayThrow || (mayTrap && !options.trapsNeverHappen);

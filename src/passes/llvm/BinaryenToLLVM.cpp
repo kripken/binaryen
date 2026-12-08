@@ -1014,7 +1014,7 @@ struct Lowerer {
           it != state.wasmModule->indirectCallEffects.end()) {
         const auto* eff = it->second.get();
         bool hasEH = state.wasmModule->features.hasExceptionHandling();
-        bool mayThrow = hasEH && eff->throws_;
+        bool mayThrow = hasEH && eff->throws();
         if (!eff->suspends && !eff->mayNotReturn &&
             (!eff->trap || state.options.trapsNeverHappen) && !mayThrow) {
           callInst->addFnAttr(llvm::Attribute::WillReturn);

@@ -994,7 +994,7 @@ bool isPureCallEffect(const EffectAnalyzer* eff, bool hasEH) {
   if (!eff) {
     return false;
   }
-  return !eff->suspends && !(hasEH && eff->throws_) && !eff->mayNotReturn &&
+  return !eff->suspends && !(hasEH && eff->throws()) && !eff->mayNotReturn &&
          !eff->writesGlobalState() && !eff->readsMutableGlobalState() &&
          !eff->hasSynchronization() && !eff->accessesSharedGlobalState();
 }

@@ -14,6 +14,7 @@
  (table $tbl 2 funcref)
  (elem (i32.const 0) $ret-1 $ret-2)
  (global $g (mut i32) (i32.const 0))
+ (tag $exn (param i32))
 
  ;; 1. FP16 loads and stores (bytes == 2, type == f32) must NOT be miscompiled
  ;; into 4-byte f32.load / f32.store.
@@ -168,5 +169,33 @@
   (loop $lp
    (br_if $lp (i32.lt_u (memory.size $smem) (local.get $target)))
   )
+ )
+
+ ;; 7. Callees throwing via legacy `try ... delegate` populate delegateTargets
+ ;; rather than throws_: callers must NOT delete calls to them or mark them
+ ;; @binaryen.idempotent / @binaryen.removable.if.unused.
+ (func $throw-via-delegate (param $c i32) (result i32)
+  (try
+   (do
+    (if (local.get $c)
+     (then (throw $exn (i32.const 1)))
+    )
+   )
+   (delegate 0)
+  )
+  (i32.const 7)
+ )
+ ;; CHECK:      (func $throw-via-delegate
+ ;; CHECK-NOT:  @binaryen.removable.if.unused
+ ;; CHECK-NOT:  @binaryen.idempotent
+ ;; CHECK:      (func $call-throw-via-delegate
+ ;; CHECK:       (call $throw-via-delegate
+ ;; TNH:        (func $throw-via-delegate
+ ;; TNH-NOT:    @binaryen.removable.if.unused
+ ;; TNH-NOT:    @binaryen.idempotent
+ ;; TNH:        (func $call-throw-via-delegate
+ ;; TNH:         (call $throw-via-delegate
+ (func $call-throw-via-delegate (export "call_throw_via_delegate") (param $c i32)
+  (drop (call $throw-via-delegate (local.get $c)))
  )
 )
