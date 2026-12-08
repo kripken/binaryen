@@ -45,6 +45,8 @@ struct FuncOptState {
   bool modified = false;
   Expression* savedBody = nullptr;
   std::vector<Type> savedVars;
+  std::unordered_map<Index, Name> savedLocalNames;
+  std::unordered_map<Name, Index> savedLocalIndices;
   Index savedCost = 0;
 };
 
@@ -343,6 +345,8 @@ struct LLVMOptFunc : public Pass {
     if (sizeGuard) {
       st.savedBody = ExpressionManipulator::copy(func->body, *module);
       st.savedVars = func->vars;
+      st.savedLocalNames = func->localNames;
+      st.savedLocalIndices = func->localIndices;
       st.savedCost = CostAnalyzer(func->body).cost;
     }
 
@@ -414,6 +418,8 @@ struct LLVMOptCleanup : public Pass {
       if (newCost > st.savedCost) {
         func->body = st.savedBody;
         func->vars = std::move(st.savedVars);
+        func->localNames = std::move(st.savedLocalNames);
+        func->localIndices = std::move(st.savedLocalIndices);
       }
     }
 #endif
