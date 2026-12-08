@@ -2068,11 +2068,15 @@ struct Lowerer {
       return nullptr;
     }
     Shareability share = curr->ref->type.getHeapType().getShared();
+    // JS string builtins trap on non-string externrefs even if non-null; only
+    // values statically typed as non-null `string` are known non-trapping.
+    bool knownNonNullString =
+      curr->ref->type.isNonNullableRef() && curr->ref->type.isString();
     auto* call = builder.CreateCall(
       state.getOrCreateStringMeasureFunc(
-        curr->op, share, canSpeculateNonNull(curr->ref->type)),
+        curr->op, share, state.options.shrinkLevel == 0 && knownNonNullString),
       {r});
-    if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
+    if (knownNonNullString || state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
@@ -2132,9 +2136,10 @@ struct Lowerer {
     Shareability share = curr->left->type.getHeapType().getShared();
     auto* call =
       builder.CreateCall(state.getOrCreateStringConcatFunc(share), {l, r});
-    if ((curr->left->type.isNonNullableRef() &&
-         curr->right->type.isNonNullableRef()) ||
-        state.options.trapsNeverHappen) {
+    bool knownNonNullStrings =
+      curr->left->type.isNonNullableRef() && curr->left->type.isString() &&
+      curr->right->type.isNonNullableRef() && curr->right->type.isString();
+    if (knownNonNullStrings || state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }
@@ -2158,20 +2163,19 @@ struct Lowerer {
       return nullptr;
     }
     Shareability share = curr->left->type.getHeapType().getShared();
+    // string.eq allows null but traps on non-null non-string externrefs;
+    // string.compare traps on null or non-string externrefs.
+    bool nonTrapping =
+      state.options.trapsNeverHappen ||
+      (curr->op == StringEqEqual
+         ? ((curr->left->type.isString() || curr->left->type.isBottomRef()) &&
+            (curr->right->type.isString() || curr->right->type.isBottomRef()))
+         : (curr->left->type.isNonNullableRef() &&
+            curr->left->type.isString() &&
+            curr->right->type.isNonNullableRef() &&
+            curr->right->type.isString()));
     auto* call = builder.CreateCall(
-      state.getOrCreateStringEqFunc(
-        curr->op,
-        share,
-        curr->op == StringEqCompare && canSpeculateNonNull(curr->left->type) &&
-          canSpeculateNonNull(curr->right->type)),
-      {l, r});
-    if (curr->op == StringEqCompare &&
-        ((curr->left->type.isNonNullableRef() &&
-          curr->right->type.isNonNullableRef()) ||
-         state.options.trapsNeverHappen)) {
-      call->addFnAttr(llvm::Attribute::WillReturn);
-      call->addFnAttr(llvm::Attribute::NoUnwind);
-    }
+      state.getOrCreateStringEqFunc(curr->op, share, nonTrapping), {l, r});
     if (curr->op == StringEqCompare) {
       markArgNonNullIfTNH(call, 0);
       markArgNonNullIfTNH(call, 1);
@@ -2232,7 +2236,9 @@ struct Lowerer {
     Shareability share = curr->ref->type.getHeapType().getShared();
     auto* call = builder.CreateCall(state.getOrCreateStringSliceWTFFunc(share),
                                     {r, start, end});
-    if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
+    bool knownNonNullString =
+      curr->ref->type.isNonNullableRef() && curr->ref->type.isString();
+    if (knownNonNullString || state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
     }

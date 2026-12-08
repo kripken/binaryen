@@ -2459,11 +2459,10 @@ struct LLVMState {
 
   llvm::Function* getOrCreateStringEqFunc(StringEqOp op,
                                           Shareability share,
-                                          bool speculatableNonNull = false) {
-    bool canSpeculate = op == StringEqEqual || speculatableNonNull;
+                                          bool nonTrapping = false) {
     std::string key = "string_eq:" + std::to_string(static_cast<int>(op)) +
                       ":" + std::to_string(static_cast<int>(share)) + ":" +
-                      std::to_string(canSpeculate ? 1 : 0);
+                      std::to_string(nonTrapping ? 1 : 0);
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
@@ -2478,7 +2477,7 @@ struct LLVMState {
     fn->addParamAttr(0, noCaptureAttr());
     fn->addParamAttr(1, noCaptureAttr());
     fn->setMemoryEffects(llvm::MemoryEffects::none());
-    if (canSpeculate) {
+    if (nonTrapping) {
       // Intentionally omit Speculatable: string.eq / string.compare are O(N)
       // and too expensive for SimplifyCFG to hoist unconditionally.
       fn->addFnAttr(llvm::Attribute::NoUnwind);

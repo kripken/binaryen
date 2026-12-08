@@ -311,6 +311,9 @@
 
  ;; 12b. String operations on (shared extern) must use addrspace(22) instead of
  ;; hardcoding unshared addrspace(12) and crashing LLVM CreateCall.
+ ;; Also (19): string.eq on (ref null (shared extern)) traps on non-string
+ ;; externrefs, so it must NOT be marked @binaryen.removable.if.unused.
+ ;; CHECK-NOT:  @binaryen.removable.if.unused
  ;; CHECK:      (func $string-ops-shared-extern
  ;; CHECK-DAG:   (string.test
  ;; CHECK-DAG:   (string.eq
@@ -318,6 +321,20 @@
   (i32.add
    (string.test (local.get $a))
    (string.eq (local.get $a) (local.get $b))
+  )
+ )
+
+ ;; 19. Guarded string.measure_wtf16 on non-null (ref extern) can still trap on
+ ;; non-string host objects: it must NOT be speculated out of an `if` or marked
+ ;; @binaryen.removable.if.unused.
+ ;; CHECK-NOT:  @binaryen.removable.if.unused
+ ;; CHECK:      (func $string-measure-guarded-extern
+ ;; CHECK:       (if (result i32)
+ ;; CHECK:        (string.measure_wtf16
+ (func $string-measure-guarded-extern (param $c i32) (param $x (ref extern)) (result i32)
+  (if (result i32) (local.get $c)
+   (then (string.measure_wtf16 (local.get $x)))
+   (else (i32.const 0))
   )
  )
 )
