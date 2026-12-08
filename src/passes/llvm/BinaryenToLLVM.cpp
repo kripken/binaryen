@@ -2067,9 +2067,10 @@ struct Lowerer {
       emitTrap();
       return nullptr;
     }
+    Shareability share = curr->ref->type.getHeapType().getShared();
     auto* call = builder.CreateCall(
-      state.getOrCreateStringMeasureFunc(curr->op,
-                                         canSpeculateNonNull(curr->ref->type)),
+      state.getOrCreateStringMeasureFunc(
+        curr->op, share, canSpeculateNonNull(curr->ref->type)),
       {r});
     if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
@@ -2098,8 +2099,10 @@ struct Lowerer {
       return nullptr;
     }
     HeapType arrHT = curr->array->type.getHeapType();
+    Shareability strShare = curr->str->type.getHeapType().getShared();
     auto* call = builder.CreateCall(
-      state.getOrCreateStringEncodeFunc(curr->op, arrHT), {s, arr, start});
+      state.getOrCreateStringEncodeFunc(curr->op, arrHT, strShare),
+      {s, arr, start});
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
@@ -2126,8 +2129,9 @@ struct Lowerer {
       emitTrap();
       return nullptr;
     }
+    Shareability share = curr->left->type.getHeapType().getShared();
     auto* call =
-      builder.CreateCall(state.getOrCreateStringConcatFunc(), {l, r});
+      builder.CreateCall(state.getOrCreateStringConcatFunc(share), {l, r});
     if ((curr->left->type.isNonNullableRef() &&
          curr->right->type.isNonNullableRef()) ||
         state.options.trapsNeverHappen) {
@@ -2153,9 +2157,11 @@ struct Lowerer {
       emitTrap();
       return nullptr;
     }
+    Shareability share = curr->left->type.getHeapType().getShared();
     auto* call = builder.CreateCall(
       state.getOrCreateStringEqFunc(
         curr->op,
+        share,
         curr->op == StringEqCompare && canSpeculateNonNull(curr->left->type) &&
           canSpeculateNonNull(curr->right->type)),
       {l, r});
@@ -2178,7 +2184,8 @@ struct Lowerer {
     if (isTerminated()) {
       return nullptr;
     }
-    return builder.CreateCall(state.getOrCreateStringTestFunc(), {r});
+    Shareability share = curr->ref->type.getHeapType().getShared();
+    return builder.CreateCall(state.getOrCreateStringTestFunc(share), {r});
   }
 
   llvm::Value* emitStringWTF16Get(StringWTF16Get* curr) {
@@ -2194,8 +2201,9 @@ struct Lowerer {
       emitTrap();
       return nullptr;
     }
+    Shareability share = curr->ref->type.getHeapType().getShared();
     auto* call =
-      builder.CreateCall(state.getOrCreateStringWTF16GetFunc(), {r, pos});
+      builder.CreateCall(state.getOrCreateStringWTF16GetFunc(share), {r, pos});
     if (state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);
       call->addFnAttr(llvm::Attribute::NoUnwind);
@@ -2221,7 +2229,8 @@ struct Lowerer {
       emitTrap();
       return nullptr;
     }
-    auto* call = builder.CreateCall(state.getOrCreateStringSliceWTFFunc(),
+    Shareability share = curr->ref->type.getHeapType().getShared();
+    auto* call = builder.CreateCall(state.getOrCreateStringSliceWTFFunc(share),
                                     {r, start, end});
     if (curr->ref->type.isNonNullableRef() || state.options.trapsNeverHappen) {
       call->addFnAttr(llvm::Attribute::WillReturn);

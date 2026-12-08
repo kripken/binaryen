@@ -1531,14 +1531,15 @@ struct Lifter {
           case OpaqueOpKind::StringMeasure:
           case OpaqueOpKind::StringWTF16Get:
           case OpaqueOpKind::StringSliceWTF:
+          case OpaqueOpKind::StringTest:
             if (!checkSub(call->getArgOperand(0),
-                          Type(HeapType::string, Nullable))) {
+                          Type(HeapTypes::ext.getBasic(info.share), Nullable))) {
               return false;
             }
             break;
           case OpaqueOpKind::StringEncode:
             if (!checkSub(call->getArgOperand(0),
-                          Type(HeapType::string, Nullable)) ||
+                          Type(HeapTypes::ext.getBasic(info.share), Nullable)) ||
                 !checkSub(call->getArgOperand(1), Type(info.heapType, Nullable))) {
               return false;
             }
@@ -1546,15 +1547,9 @@ struct Lifter {
           case OpaqueOpKind::StringConcat:
           case OpaqueOpKind::StringEq:
             if (!checkSub(call->getArgOperand(0),
-                          Type(HeapType::string, Nullable)) ||
+                          Type(HeapTypes::ext.getBasic(info.share), Nullable)) ||
                 !checkSub(call->getArgOperand(1),
-                          Type(HeapType::string, Nullable))) {
-              return false;
-            }
-            break;
-          case OpaqueOpKind::StringTest:
-            if (!checkSub(call->getArgOperand(0),
-                          Type(HeapType::ext, Nullable))) {
+                          Type(HeapTypes::ext.getBasic(info.share), Nullable))) {
               return false;
             }
             break;

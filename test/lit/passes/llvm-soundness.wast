@@ -308,4 +308,16 @@
  (func $struct-wait-ref (param $s (ref $s_eq)) (param $wq (ref (shared waitqueue))) (param $exp (ref null (shared eq))) (result i32)
   (struct.wait $s_eq 0 (local.get $s) (local.get $wq) (local.get $exp) (i64.const 0))
  )
+
+ ;; 12b. String operations on (shared extern) must use addrspace(22) instead of
+ ;; hardcoding unshared addrspace(12) and crashing LLVM CreateCall.
+ ;; CHECK:      (func $string-ops-shared-extern
+ ;; CHECK-DAG:   (string.test
+ ;; CHECK-DAG:   (string.eq
+ (func $string-ops-shared-extern (param $a (ref null (shared extern))) (param $b (ref null (shared extern))) (result i32)
+  (i32.add
+   (string.test (local.get $a))
+   (string.eq (local.get $a) (local.get $b))
+  )
+ )
 )

@@ -2356,15 +2356,17 @@ struct LLVMState {
   }
 
   llvm::Function* getOrCreateStringMeasureFunc(StringMeasureOp op,
+                                               Shareability share,
                                                bool speculatableNonNull = false) {
     std::string key = "string_measure:" + std::to_string(static_cast<int>(op)) +
-                      ":" + std::to_string(speculatableNonNull ? 1 : 0);
+                      ":" + std::to_string(static_cast<int>(share)) + ":" +
+                      std::to_string(speculatableNonNull ? 1 : 0);
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
     auto* fnTy = llvm::FunctionType::get(
       llvm::Type::getInt32Ty(ctx),
-      {toLLVMType(Type(HeapType::string, Nullable))},
+      {toLLVMType(Type(HeapTypes::ext.getBasic(share), Nullable))},
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_measure", &llvmMod);
@@ -2383,6 +2385,7 @@ struct LLVMState {
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::StringMeasure;
     info.stringMeasureOp = op;
+    info.share = share;
     info.resultType = Type::i32;
     namedOpaqueFuncs[key] = fn;
     opaqueOps[fn] = info;
@@ -2390,15 +2393,17 @@ struct LLVMState {
   }
 
   llvm::Function* getOrCreateStringEncodeFunc(StringEncodeOp op,
-                                              HeapType arrayHT) {
+                                              HeapType arrayHT,
+                                              Shareability strShare) {
     std::string key = "string_encode:" + std::to_string(static_cast<int>(op)) +
-                      ":" + std::to_string(arrayHT.getID());
+                      ":" + std::to_string(arrayHT.getID()) + ":" +
+                      std::to_string(static_cast<int>(strShare));
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
     auto* fnTy = llvm::FunctionType::get(
       llvm::Type::getInt32Ty(ctx),
-      {toLLVMType(Type(HeapType::string, Nullable)),
+      {toLLVMType(Type(HeapTypes::ext.getBasic(strShare), Nullable)),
        toLLVMType(Type(arrayHT, Nullable)),
        llvm::Type::getInt32Ty(ctx)},
       false);
@@ -2419,21 +2424,23 @@ struct LLVMState {
     info.kind = OpaqueOpKind::StringEncode;
     info.stringEncodeOp = op;
     info.heapType = arrayHT;
+    info.share = strShare;
     info.resultType = Type::i32;
     namedOpaqueFuncs[key] = fn;
     opaqueOps[fn] = info;
     return fn;
   }
 
-  llvm::Function* getOrCreateStringConcatFunc() {
-    std::string key = "string_concat";
+  llvm::Function* getOrCreateStringConcatFunc(Shareability share) {
+    std::string key =
+      "string_concat:" + std::to_string(static_cast<int>(share));
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
-    Type strNull(HeapType::string, Nullable);
+    Type extNull(HeapTypes::ext.getBasic(share), Nullable);
     Type strNonNull(HeapType::string, NonNullable);
     auto* fnTy = llvm::FunctionType::get(
-      toLLVMType(strNonNull), {toLLVMType(strNull), toLLVMType(strNull)}, false);
+      toLLVMType(strNonNull), {toLLVMType(extNull), toLLVMType(extNull)}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_concat", &llvmMod);
     fn->addFnAttr(llvm::Attribute::NoSync);
@@ -2443,6 +2450,7 @@ struct LLVMState {
     fn->setMemoryEffects(llvm::MemoryEffects::none());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::StringConcat;
+    info.share = share;
     info.resultType = strNonNull;
     namedOpaqueFuncs[key] = fn;
     opaqueOps[fn] = info;
@@ -2450,17 +2458,19 @@ struct LLVMState {
   }
 
   llvm::Function* getOrCreateStringEqFunc(StringEqOp op,
+                                          Shareability share,
                                           bool speculatableNonNull = false) {
     bool canSpeculate = op == StringEqEqual || speculatableNonNull;
     std::string key = "string_eq:" + std::to_string(static_cast<int>(op)) +
-                      ":" + std::to_string(canSpeculate ? 1 : 0);
+                      ":" + std::to_string(static_cast<int>(share)) + ":" +
+                      std::to_string(canSpeculate ? 1 : 0);
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
-    Type strNull(HeapType::string, Nullable);
+    Type extNull(HeapTypes::ext.getBasic(share), Nullable);
     auto* fnTy = llvm::FunctionType::get(
       llvm::Type::getInt32Ty(ctx),
-      {toLLVMType(strNull), toLLVMType(strNull)},
+      {toLLVMType(extNull), toLLVMType(extNull)},
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_eq", &llvmMod);
@@ -2483,20 +2493,21 @@ struct LLVMState {
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::StringEq;
     info.stringEqOp = op;
+    info.share = share;
     info.resultType = Type::i32;
     namedOpaqueFuncs[key] = fn;
     opaqueOps[fn] = info;
     return fn;
   }
 
-  llvm::Function* getOrCreateStringTestFunc() {
-    std::string key = "string_test";
+  llvm::Function* getOrCreateStringTestFunc(Shareability share) {
+    std::string key = "string_test:" + std::to_string(static_cast<int>(share));
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
     auto* fnTy = llvm::FunctionType::get(
       llvm::Type::getInt32Ty(ctx),
-      {toLLVMType(Type(HeapType::ext, Nullable))},
+      {toLLVMType(Type(HeapTypes::ext.getBasic(share), Nullable))},
       false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_test", &llvmMod);
@@ -2513,20 +2524,24 @@ struct LLVMState {
     fn->addRetAttrs(ab);
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::StringTest;
+    info.share = share;
     info.resultType = Type::i32;
     namedOpaqueFuncs[key] = fn;
     opaqueOps[fn] = info;
     return fn;
   }
 
-  llvm::Function* getOrCreateStringWTF16GetFunc() {
-    std::string key = "string_wtf16_get";
+  llvm::Function* getOrCreateStringWTF16GetFunc(Shareability share) {
+    std::string key =
+      "string_wtf16_get:" + std::to_string(static_cast<int>(share));
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
     auto* i32Ty = llvm::Type::getInt32Ty(ctx);
     auto* fnTy = llvm::FunctionType::get(
-      i32Ty, {toLLVMType(Type(HeapType::string, Nullable)), i32Ty}, false);
+      i32Ty,
+      {toLLVMType(Type(HeapTypes::ext.getBasic(share), Nullable)), i32Ty},
+      false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_wtf16_get", &llvmMod);
     fn->addFnAttr(llvm::Attribute::NoSync);
@@ -2538,22 +2553,24 @@ struct LLVMState {
     fn->addRetAttrs(ab);
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::StringWTF16Get;
+    info.share = share;
     info.resultType = Type::i32;
     namedOpaqueFuncs[key] = fn;
     opaqueOps[fn] = info;
     return fn;
   }
 
-  llvm::Function* getOrCreateStringSliceWTFFunc() {
-    std::string key = "string_slice_wtf";
+  llvm::Function* getOrCreateStringSliceWTFFunc(Shareability share) {
+    std::string key =
+      "string_slice_wtf:" + std::to_string(static_cast<int>(share));
     if (auto it = namedOpaqueFuncs.find(key); it != namedOpaqueFuncs.end()) {
       return it->second;
     }
     auto* i32Ty = llvm::Type::getInt32Ty(ctx);
-    Type strNull(HeapType::string, Nullable);
+    Type extNull(HeapTypes::ext.getBasic(share), Nullable);
     Type strNonNull(HeapType::string, NonNullable);
     auto* fnTy = llvm::FunctionType::get(
-      toLLVMType(strNonNull), {toLLVMType(strNull), i32Ty, i32Ty}, false);
+      toLLVMType(strNonNull), {toLLVMType(extNull), i32Ty, i32Ty}, false);
     auto* fn = llvm::Function::Create(
       fnTy, llvm::Function::ExternalLinkage, "__byn.string_slice_wtf", &llvmMod);
     fn->addFnAttr(llvm::Attribute::NoSync);
@@ -2562,6 +2579,7 @@ struct LLVMState {
     fn->setMemoryEffects(llvm::MemoryEffects::none());
     OpaqueOpInfo info;
     info.kind = OpaqueOpKind::StringSliceWTF;
+    info.share = share;
     info.resultType = strNonNull;
     namedOpaqueFuncs[key] = fn;
     opaqueOps[fn] = info;
