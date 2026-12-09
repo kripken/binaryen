@@ -46,6 +46,8 @@
 #include <ir/branch-utils.h>
 #include <ir/effects.h>
 #include <ir/iteration.h>
+#include <ir/local-graph.h>
+#include <ir/utils.h>
 #include <pass.h>
 #include <support/small_vector.h>
 #include <wasm-builder.h>
@@ -62,6 +64,206 @@ Index maxDemandedBits64(uint64_t mask) {
   return mask ? 64 - Bits::countLeadingZeroes(mask) : 0;
 }
 
+Expression* stripMask32(Expression* curr) {
+  auto* binary = curr->dynCast<Binary>();
+  if (!binary || binary->op != AndInt64) {
+    return nullptr;
+  }
+  if (auto* c = binary->right->dynCast<Const>()) {
+    if (uint64_t(c->value.geti64()) == 0xFFFFFFFFu) {
+      return binary->left;
+    }
+  }
+  if (auto* c = binary->left->dynCast<Const>()) {
+    if (uint64_t(c->value.geti64()) == 0xFFFFFFFFu) {
+      return binary->right;
+    }
+  }
+  return nullptr;
+}
+
+// Emit (childPtr, childDemandedMask) pairs in reverse execution order for a
+// top-down LIFO traversal.
+template<typename Fn>
+void forEachDemandedChild(Expression* curr, uint64_t demandedMask, Fn&& emit) {
+  if (curr->type != Type::i64) {
+    if (auto* unary = curr->dynCast<Unary>()) {
+      if (unary->op == WrapInt64) {
+        emit(&unary->value, 0xFFFFFFFFu);
+        return;
+      }
+    } else if (auto* store = curr->dynCast<Store>()) {
+      uint64_t valMask = (store->value->type == Type::i64 && store->bytes < 8)
+                           ? uint64_t(Bits::lowBitMask64(store->bytes * 8))
+                           : kFullMask64;
+      emit(&store->value, valMask);
+      emit(&store->ptr, kFullMask64);
+      return;
+    } else if (auto* store = curr->dynCast<ArrayStore>()) {
+      uint64_t valMask = (store->value->type == Type::i64 && store->bytes < 8)
+                           ? uint64_t(Bits::lowBitMask64(store->bytes * 8))
+                           : kFullMask64;
+      emit(&store->value, valMask);
+      emit(&store->index, kFullMask64);
+      emit(&store->ref, kFullMask64);
+      return;
+    }
+    for (auto* childp : ChildIterator(curr).children) {
+      emit(childp, kFullMask64);
+    }
+    return;
+  }
+
+  if (auto* unary = curr->dynCast<Unary>()) {
+    switch (unary->op) {
+      case ExtendS8Int64:
+        emit(&unary->value,
+             (demandedMask & 0xFF) |
+               ((demandedMask & ~uint64_t(0xFF)) ? 0x80 : 0));
+        return;
+      case ExtendS16Int64:
+        emit(&unary->value,
+             (demandedMask & 0xFFFF) |
+               ((demandedMask & ~uint64_t(0xFFFF)) ? 0x8000 : 0));
+        return;
+      case ExtendS32Int64:
+        emit(&unary->value,
+             (demandedMask & 0xFFFFFFFF) |
+               ((demandedMask & ~uint64_t(0xFFFFFFFF)) ? uint64_t(0x80000000)
+                                                       : 0));
+        return;
+      default:
+        emit(&unary->value, kFullMask64);
+        return;
+    }
+  }
+  if (auto* binary = curr->dynCast<Binary>()) {
+    auto* leftC = binary->left->dynCast<Const>();
+    auto* rightC = binary->right->dynCast<Const>();
+    auto maxBits = maxDemandedBits64(demandedMask);
+    uint64_t lowMask = uint64_t(Bits::lowBitMask64(maxBits));
+    auto emitPair = [&](uint64_t leftMask, uint64_t rightMask) {
+      emit(&binary->right, rightMask);
+      emit(&binary->left, leftMask);
+    };
+    switch (binary->op) {
+      case AddInt64:
+      case SubInt64:
+      case MulInt64:
+        emitPair(lowMask, lowMask);
+        return;
+      case AndInt64:
+        emitPair(
+          rightC ? (demandedMask & uint64_t(rightC->value.geti64()))
+                 : demandedMask,
+          leftC ? (demandedMask & uint64_t(leftC->value.geti64()))
+                : demandedMask);
+        return;
+      case OrInt64:
+        emitPair(
+          rightC ? (demandedMask & ~uint64_t(rightC->value.geti64()))
+                 : demandedMask,
+          leftC ? (demandedMask & ~uint64_t(leftC->value.geti64()))
+                : demandedMask);
+        return;
+      case XorInt64:
+        emitPair(demandedMask, demandedMask);
+        return;
+      case ShlInt64:
+        if (rightC) {
+          emit(&binary->left, demandedMask >> (rightC->value.geti64() & 63));
+        } else {
+          emitPair(lowMask, 0x3F);
+        }
+        return;
+      case ShrUInt64:
+        if (rightC) {
+          emit(&binary->left, demandedMask << (rightC->value.geti64() & 63));
+        } else {
+          emitPair(kFullMask64, 0x3F);
+        }
+        return;
+      case ShrSInt64:
+        if (rightC) {
+          Index shift = rightC->value.geti64() & 63;
+          uint64_t leftMask = demandedMask << shift;
+          if (maxBits + shift > 64) {
+            leftMask |= uint64_t(1) << 63;
+          }
+          emit(&binary->left, leftMask);
+        } else {
+          emitPair(kFullMask64, 0x3F);
+        }
+        return;
+      case RotLInt64:
+      case RotRInt64:
+        emitPair(kFullMask64, 0x3F);
+        return;
+      default:
+        emitPair(kFullMask64, kFullMask64);
+        return;
+    }
+  }
+  if (auto* rmw = curr->dynCast<AtomicRMW>()) {
+    uint64_t valMask = rmw->bytes < 8
+                         ? uint64_t(Bits::lowBitMask64(rmw->bytes * 8))
+                         : kFullMask64;
+    emit(&rmw->value, valMask);
+    emit(&rmw->ptr, kFullMask64);
+    return;
+  }
+  if (auto* cmpxchg = curr->dynCast<AtomicCmpxchg>()) {
+    uint64_t valMask = cmpxchg->bytes < 8
+                         ? uint64_t(Bits::lowBitMask64(cmpxchg->bytes * 8))
+                         : kFullMask64;
+    emit(&cmpxchg->replacement, valMask);
+    emit(&cmpxchg->expected, valMask);
+    emit(&cmpxchg->ptr, kFullMask64);
+    return;
+  }
+  if (auto* select = curr->dynCast<Select>()) {
+    emit(&select->condition, kFullMask64);
+    emit(&select->ifFalse, demandedMask);
+    emit(&select->ifTrue, demandedMask);
+    return;
+  }
+  if (auto* iff = curr->dynCast<If>()) {
+    if (iff->ifFalse) {
+      emit(&iff->ifFalse, demandedMask);
+    }
+    emit(&iff->ifTrue, demandedMask);
+    emit(&iff->condition, kFullMask64);
+    return;
+  }
+  if (auto* block = curr->dynCast<Block>()) {
+    if (!block->list.empty()) {
+      emit(&block->list.back(), demandedMask);
+      for (Index i = block->list.size() - 1; i-- > 0;) {
+        emit(&block->list[i], kFullMask64);
+      }
+    }
+    return;
+  }
+  if (auto* loop = curr->dynCast<Loop>()) {
+    emit(&loop->body, demandedMask);
+    return;
+  }
+  if (auto* tryTable = curr->dynCast<TryTable>()) {
+    emit(&tryTable->body, demandedMask);
+    return;
+  }
+  if (auto* try_ = curr->dynCast<Try>()) {
+    for (Index i = try_->catchBodies.size(); i-- > 0;) {
+      emit(&try_->catchBodies[i], demandedMask);
+    }
+    emit(&try_->body, demandedMask);
+    return;
+  }
+  for (auto* childp : ChildIterator(curr).children) {
+    emit(childp, kFullMask64);
+  }
+}
+
 struct NarrowI64 : public WalkerPass<ExpressionStackWalker<NarrowI64>> {
   bool isFunctionParallel() override { return true; }
 
@@ -71,8 +273,10 @@ struct NarrowI64 : public WalkerPass<ExpressionStackWalker<NarrowI64>> {
 
   void doWalkFunction(Function* func) {
     simplifyDemandedBits(&func->body);
-    scannedLocals = false;
-    localInfo.clear();
+    resetLocalAnalysis();
+    if (synthesizeRotates32(&func->body)) {
+      resetLocalAnalysis();
+    }
     Super::doWalkFunction(func);
   }
 
@@ -85,13 +289,29 @@ struct NarrowI64 : public WalkerPass<ExpressionStackWalker<NarrowI64>> {
   }
 
 private:
+  std::optional<LocalGraph> localGraph;
   Bits::LocalInfo localInfo;
   Bits::Provider bits{&localInfo};
   bool scannedLocals = false;
 
+  void resetLocalAnalysis() {
+    localGraph.reset();
+    scannedLocals = false;
+    localInfo.clear();
+  }
+
+  void ensureLocalGraph() {
+    if (!localGraph) {
+      localGraph.emplace(getFunction(), getModule());
+      localGraph->computeSetInfluences();
+    }
+  }
+
   void ensureLocalInfo() {
     if (!scannedLocals) {
-      localInfo.scan(getFunction(), *getModule(), getPassOptions());
+      ensureLocalGraph();
+      localInfo.scan(
+        getFunction(), *getModule(), getPassOptions(), &*localGraph);
       scannedLocals = true;
     }
   }
@@ -126,303 +346,331 @@ private:
       auto foldConst = [&](int64_t val) {
         *currp = builder.makeConst(Literal(val));
       };
+      auto emit = [&](Expression** childp, uint64_t mask) {
+        stack.emplace_back(childp, mask);
+      };
 
-      if (curr->type != Type::i64) {
+      if (curr->type == Type::i64 && demandedMask != kFullMask64) {
         if (auto* unary = curr->dynCast<Unary>()) {
-          if (unary->op == WrapInt64) {
-            stack.emplace_back(&unary->value, 0xFFFFFFFFu);
+          if ((unary->op == ExtendS8Int64 &&
+               (demandedMask & ~uint64_t(0xFF)) == 0) ||
+              (unary->op == ExtendS16Int64 &&
+               (demandedMask & ~uint64_t(0xFFFF)) == 0) ||
+              (unary->op == ExtendS32Int64 &&
+               (demandedMask & ~uint64_t(0xFFFFFFFF)) == 0)) {
+            skipTo(unary->value);
             continue;
           }
-        } else if (auto* store = curr->dynCast<Store>()) {
-          uint64_t valMask =
-            (store->value->type == Type::i64 && store->bytes < 8)
-              ? uint64_t(Bits::lowBitMask64(store->bytes * 8))
-              : kFullMask64;
-          stack.emplace_back(&store->value, valMask);
-          stack.emplace_back(&store->ptr, kFullMask64);
-          continue;
-        } else if (auto* store = curr->dynCast<ArrayStore>()) {
-          uint64_t valMask =
-            (store->value->type == Type::i64 && store->bytes < 8)
-              ? uint64_t(Bits::lowBitMask64(store->bytes * 8))
-              : kFullMask64;
-          stack.emplace_back(&store->value, valMask);
-          stack.emplace_back(&store->index, kFullMask64);
-          stack.emplace_back(&store->ref, kFullMask64);
-          continue;
-        }
-        for (auto* childp : ChildIterator(curr).children) {
-          stack.emplace_back(childp, kFullMask64);
-        }
-        continue;
-      }
-
-      bool narrowed = demandedMask != kFullMask64;
-      if (auto* unary = curr->dynCast<Unary>()) {
-        if (narrowed) {
-          switch (unary->op) {
-            case ExtendS8Int64:
-              if ((demandedMask & ~uint64_t(0xFF)) == 0) {
-                skipTo(unary->value);
+        } else if (auto* binary = curr->dynCast<Binary>()) {
+          auto* leftC = binary->left->dynCast<Const>();
+          auto* rightC = binary->right->dynCast<Const>();
+          auto maxBits = maxDemandedBits64(demandedMask);
+          uint64_t lowMask = uint64_t(Bits::lowBitMask64(maxBits));
+          bool simplified = true;
+          switch (binary->op) {
+            case AddInt64:
+              if (rightC && (uint64_t(rightC->value.geti64()) & lowMask) == 0) {
+                skipTo(binary->left);
+              } else if (leftC &&
+                         (uint64_t(leftC->value.geti64()) & lowMask) == 0) {
+                skipTo(binary->right);
               } else {
-                stack.emplace_back(&unary->value, (demandedMask & 0xFF) | 0x80);
+                simplified = false;
               }
-              continue;
-            case ExtendS16Int64:
-              if ((demandedMask & ~uint64_t(0xFFFF)) == 0) {
-                skipTo(unary->value);
+              break;
+            case SubInt64:
+              if (rightC && (uint64_t(rightC->value.geti64()) & lowMask) == 0) {
+                skipTo(binary->left);
               } else {
-                stack.emplace_back(&unary->value,
-                                   (demandedMask & 0xFFFF) | 0x8000);
+                simplified = false;
               }
-              continue;
-            case ExtendS32Int64:
-              if ((demandedMask & ~uint64_t(0xFFFFFFFF)) == 0) {
-                skipTo(unary->value);
+              break;
+            case MulInt64:
+              if (rightC && (uint64_t(rightC->value.geti64()) & lowMask) == 0 &&
+                  !effects(binary->left).hasSideEffects()) {
+                foldConst(0);
+              } else if (leftC &&
+                         (uint64_t(leftC->value.geti64()) & lowMask) == 0 &&
+                         !effects(binary->right).hasSideEffects()) {
+                foldConst(0);
+              } else if (rightC &&
+                         (uint64_t(rightC->value.geti64()) & lowMask) ==
+                           (uint64_t(1) & lowMask)) {
+                skipTo(binary->left);
+              } else if (leftC && (uint64_t(leftC->value.geti64()) & lowMask) ==
+                                    (uint64_t(1) & lowMask)) {
+                skipTo(binary->right);
               } else {
-                stack.emplace_back(&unary->value,
-                                   (demandedMask & 0xFFFFFFFF) |
-                                     uint64_t(0x80000000));
+                simplified = false;
               }
-              continue;
+              break;
+            case AndInt64:
+              if (rightC &&
+                  (demandedMask & uint64_t(rightC->value.geti64())) == 0 &&
+                  !effects(binary->left).hasSideEffects()) {
+                foldConst(0);
+              } else if (rightC && (demandedMask &
+                                    ~uint64_t(rightC->value.geti64())) == 0) {
+                skipTo(binary->left);
+              } else if (leftC &&
+                         (demandedMask & uint64_t(leftC->value.geti64())) ==
+                           0 &&
+                         !effects(binary->right).hasSideEffects()) {
+                foldConst(0);
+              } else if (leftC && (demandedMask &
+                                   ~uint64_t(leftC->value.geti64())) == 0) {
+                skipTo(binary->right);
+              } else {
+                simplified = false;
+              }
+              break;
+            case OrInt64:
+              if (rightC &&
+                  (demandedMask & ~uint64_t(rightC->value.geti64())) == 0 &&
+                  !effects(binary->left).hasSideEffects()) {
+                foldConst(rightC->value.geti64());
+              } else if (rightC && (demandedMask &
+                                    uint64_t(rightC->value.geti64())) == 0) {
+                skipTo(binary->left);
+              } else if (leftC &&
+                         (demandedMask & ~uint64_t(leftC->value.geti64())) ==
+                           0 &&
+                         !effects(binary->right).hasSideEffects()) {
+                foldConst(leftC->value.geti64());
+              } else if (leftC &&
+                         (demandedMask & uint64_t(leftC->value.geti64())) ==
+                           0) {
+                skipTo(binary->right);
+              } else {
+                simplified = false;
+              }
+              break;
+            case XorInt64:
+              if (rightC &&
+                  (demandedMask & uint64_t(rightC->value.geti64())) == 0) {
+                skipTo(binary->left);
+              } else if (leftC &&
+                         (demandedMask & uint64_t(leftC->value.geti64())) ==
+                           0) {
+                skipTo(binary->right);
+              } else {
+                simplified = false;
+              }
+              break;
+            case ShlInt64:
+              if (rightC) {
+                Index shift = rightC->value.geti64() & 63;
+                if (shift == 0) {
+                  skipTo(binary->left);
+                } else if (shift >= maxBits &&
+                           !effects(binary->left).hasSideEffects()) {
+                  foldConst(0);
+                } else {
+                  simplified = false;
+                }
+              } else {
+                simplified = false;
+              }
+              break;
+            case ShrUInt64:
+              if (rightC) {
+                Index shift = rightC->value.geti64() & 63;
+                if (shift == 0) {
+                  skipTo(binary->left);
+                } else if ((demandedMask << shift) == 0 &&
+                           !effects(binary->left).hasSideEffects()) {
+                  foldConst(0);
+                } else {
+                  simplified = false;
+                }
+              } else {
+                simplified = false;
+              }
+              break;
+            case ShrSInt64:
+            case RotLInt64:
+            case RotRInt64:
+              if (rightC && (rightC->value.geti64() & 63) == 0) {
+                skipTo(binary->left);
+              } else {
+                simplified = false;
+              }
+              break;
             default:
+              simplified = false;
               break;
           }
-        }
-        stack.emplace_back(&unary->value, kFullMask64);
-      } else if (auto* binary = curr->dynCast<Binary>()) {
-        auto* leftC = binary->left->dynCast<Const>();
-        auto* rightC = binary->right->dynCast<Const>();
-        auto maxBits = maxDemandedBits64(demandedMask);
-        uint64_t lowMask = uint64_t(Bits::lowBitMask64(maxBits));
-        auto pushChildren = [&](uint64_t leftMask, uint64_t rightMask) {
-          stack.emplace_back(&binary->right, rightMask);
-          stack.emplace_back(&binary->left, leftMask);
-        };
-        switch (binary->op) {
-          case AddInt64:
-            if (narrowed && rightC &&
-                (uint64_t(rightC->value.geti64()) & lowMask) == 0) {
-              skipTo(binary->left);
-            } else if (narrowed && leftC &&
-                       (uint64_t(leftC->value.geti64()) & lowMask) == 0) {
-              skipTo(binary->right);
-            } else {
-              pushChildren(lowMask, lowMask);
-            }
-            continue;
-          case SubInt64:
-            if (narrowed && rightC &&
-                (uint64_t(rightC->value.geti64()) & lowMask) == 0) {
-              skipTo(binary->left);
-            } else {
-              pushChildren(lowMask, lowMask);
-            }
-            continue;
-          case MulInt64:
-            if (narrowed && rightC &&
-                (uint64_t(rightC->value.geti64()) & lowMask) == 0 &&
-                !effects(binary->left).hasSideEffects()) {
-              foldConst(0);
-            } else if (narrowed && leftC &&
-                       (uint64_t(leftC->value.geti64()) & lowMask) == 0 &&
-                       !effects(binary->right).hasSideEffects()) {
-              foldConst(0);
-            } else if (narrowed && rightC &&
-                       (uint64_t(rightC->value.geti64()) & lowMask) ==
-                         (1 & lowMask)) {
-              skipTo(binary->left);
-            } else if (narrowed && leftC &&
-                       (uint64_t(leftC->value.geti64()) & lowMask) ==
-                         (1 & lowMask)) {
-              skipTo(binary->right);
-            } else {
-              pushChildren(lowMask, lowMask);
-            }
-            continue;
-          case AndInt64: {
-            if (narrowed && rightC) {
-              uint64_t mask = uint64_t(rightC->value.geti64());
-              if ((demandedMask & mask) == 0 &&
-                  !effects(binary->left).hasSideEffects()) {
-                foldConst(0);
-                continue;
-              }
-              if ((demandedMask & ~mask) == 0) {
-                skipTo(binary->left);
-                continue;
-              }
-            }
-            if (narrowed && leftC) {
-              uint64_t mask = uint64_t(leftC->value.geti64());
-              if ((demandedMask & mask) == 0 &&
-                  !effects(binary->right).hasSideEffects()) {
-                foldConst(0);
-                continue;
-              }
-              if ((demandedMask & ~mask) == 0) {
-                skipTo(binary->right);
-                continue;
-              }
-            }
-            uint64_t leftMask =
-              rightC ? (demandedMask & uint64_t(rightC->value.geti64()))
-                     : demandedMask;
-            uint64_t rightMask =
-              leftC ? (demandedMask & uint64_t(leftC->value.geti64()))
-                    : demandedMask;
-            pushChildren(leftMask, rightMask);
+          if (simplified) {
             continue;
           }
-          case OrInt64: {
-            if (narrowed && rightC) {
-              uint64_t mask = uint64_t(rightC->value.geti64());
-              if ((demandedMask & ~mask) == 0 &&
-                  !effects(binary->left).hasSideEffects()) {
-                foldConst(int64_t(mask));
-                continue;
-              }
-              if ((demandedMask & mask) == 0) {
-                skipTo(binary->left);
-                continue;
-              }
-            }
-            if (narrowed && leftC) {
-              uint64_t mask = uint64_t(leftC->value.geti64());
-              if ((demandedMask & ~mask) == 0 &&
-                  !effects(binary->right).hasSideEffects()) {
-                foldConst(int64_t(mask));
-                continue;
-              }
-              if ((demandedMask & mask) == 0) {
-                skipTo(binary->right);
-                continue;
-              }
-            }
-            uint64_t leftMask =
-              rightC ? (demandedMask & ~uint64_t(rightC->value.geti64()))
-                     : demandedMask;
-            uint64_t rightMask =
-              leftC ? (demandedMask & ~uint64_t(leftC->value.geti64()))
-                    : demandedMask;
-            pushChildren(leftMask, rightMask);
-            continue;
-          }
-          case XorInt64:
-            if (narrowed && rightC &&
-                (demandedMask & uint64_t(rightC->value.geti64())) == 0) {
-              skipTo(binary->left);
-            } else if (narrowed && leftC &&
-                       (demandedMask & uint64_t(leftC->value.geti64())) == 0) {
-              skipTo(binary->right);
-            } else {
-              pushChildren(demandedMask, demandedMask);
-            }
-            continue;
-          case ShlInt64:
-            if (rightC) {
-              Index shift = rightC->value.geti64() & 63;
-              if (narrowed && shift == 0) {
-                skipTo(binary->left);
-              } else if (narrowed && shift >= maxBits &&
-                         !effects(binary->left).hasSideEffects()) {
-                foldConst(0);
-              } else {
-                stack.emplace_back(&binary->left, demandedMask >> shift);
-              }
-            } else {
-              pushChildren(lowMask, 0x3F);
-            }
-            continue;
-          case ShrUInt64:
-            if (rightC) {
-              Index shift = rightC->value.geti64() & 63;
-              uint64_t leftMask = demandedMask << shift;
-              if (narrowed && shift == 0) {
-                skipTo(binary->left);
-              } else if (narrowed && leftMask == 0 &&
-                         !effects(binary->left).hasSideEffects()) {
-                foldConst(0);
-              } else {
-                stack.emplace_back(&binary->left, leftMask);
-              }
-            } else {
-              pushChildren(kFullMask64, 0x3F);
-            }
-            continue;
-          case ShrSInt64:
-            if (rightC) {
-              Index shift = rightC->value.geti64() & 63;
-              if (narrowed && shift == 0) {
-                skipTo(binary->left);
-              } else {
-                uint64_t leftMask = demandedMask << shift;
-                if (maxBits + shift > 64) {
-                  leftMask |= uint64_t(1) << 63;
-                }
-                stack.emplace_back(&binary->left, leftMask);
-              }
-            } else {
-              pushChildren(kFullMask64, 0x3F);
-            }
-            continue;
-          case RotLInt64:
-          case RotRInt64:
-            if (narrowed && rightC && (rightC->value.geti64() & 63) == 0) {
-              skipTo(binary->left);
-            } else {
-              pushChildren(kFullMask64, 0x3F);
-            }
-            continue;
-          default:
-            pushChildren(kFullMask64, kFullMask64);
-            continue;
-        }
-      } else if (auto* rmw = curr->dynCast<AtomicRMW>()) {
-        uint64_t valMask = rmw->bytes < 8
-                             ? uint64_t(Bits::lowBitMask64(rmw->bytes * 8))
-                             : kFullMask64;
-        stack.emplace_back(&rmw->value, valMask);
-        stack.emplace_back(&rmw->ptr, kFullMask64);
-      } else if (auto* cmpxchg = curr->dynCast<AtomicCmpxchg>()) {
-        uint64_t valMask = cmpxchg->bytes < 8
-                             ? uint64_t(Bits::lowBitMask64(cmpxchg->bytes * 8))
-                             : kFullMask64;
-        stack.emplace_back(&cmpxchg->replacement, valMask);
-        stack.emplace_back(&cmpxchg->expected, valMask);
-        stack.emplace_back(&cmpxchg->ptr, kFullMask64);
-      } else if (auto* select = curr->dynCast<Select>()) {
-        stack.emplace_back(&select->condition, kFullMask64);
-        stack.emplace_back(&select->ifFalse, demandedMask);
-        stack.emplace_back(&select->ifTrue, demandedMask);
-      } else if (auto* iff = curr->dynCast<If>()) {
-        if (iff->ifFalse) {
-          stack.emplace_back(&iff->ifFalse, demandedMask);
-        }
-        stack.emplace_back(&iff->ifTrue, demandedMask);
-        stack.emplace_back(&iff->condition, kFullMask64);
-      } else if (auto* block = curr->dynCast<Block>()) {
-        if (!block->list.empty()) {
-          stack.emplace_back(&block->list.back(), demandedMask);
-          for (Index i = block->list.size() - 1; i-- > 0;) {
-            stack.emplace_back(&block->list[i], kFullMask64);
-          }
-        }
-      } else if (auto* loop = curr->dynCast<Loop>()) {
-        stack.emplace_back(&loop->body, demandedMask);
-      } else if (auto* tryTable = curr->dynCast<TryTable>()) {
-        stack.emplace_back(&tryTable->body, demandedMask);
-      } else if (auto* try_ = curr->dynCast<Try>()) {
-        for (Index i = try_->catchBodies.size(); i-- > 0;) {
-          stack.emplace_back(&try_->catchBodies[i], demandedMask);
-        }
-        stack.emplace_back(&try_->body, demandedMask);
-      } else {
-        for (auto* childp : ChildIterator(curr).children) {
-          stack.emplace_back(childp, kFullMask64);
         }
       }
+      forEachDemandedChild(curr, demandedMask, emit);
     }
+  }
+
+  // Synthesize i32.rotl from 32-bit rotates emulated in i64 (including mixed
+  // wrapped i32.or forms, optional `& 0xffffffff`, commuted arms, and
+  // consecutive local.tee / local.get pairs where dead tees are dropped).
+  Expression* trySynthesizeRotate32(Binary* orBin,
+                                    bool low32Only,
+                                    Builder& builder) {
+    bool parentIs32 = orBin->op == OrInt32;
+    if ((parentIs32 && orBin->type != Type::i32) ||
+        (!parentIs32 && orBin->type != Type::i64)) {
+      return nullptr;
+    }
+    struct ShiftArm {
+      Expression* unmaskedBase = nullptr;
+      Index shift = 0;
+      bool isLeft = false;
+      bool maskedTo32 = false;
+      bool inputTruncatedTo32 = false;
+    };
+    auto parseArm = [&](Expression* expr, ShiftArm& arm) -> bool {
+      bool outerWrapped = false;
+      bool outerMasked32 = false;
+      if (parentIs32) {
+        if (auto* u = expr->dynCast<Unary>(); u && u->op == WrapInt64) {
+          expr = u->value;
+          outerWrapped = true;
+        }
+      }
+      if (!parentIs32 || outerWrapped) {
+        if (auto* inner = stripMask32(expr)) {
+          expr = inner;
+          outerMasked32 = true;
+        }
+      }
+      auto* bin = expr->dynCast<Binary>();
+      if (!bin) {
+        return false;
+      }
+      auto* c = bin->right->dynCast<Const>();
+      if (!c) {
+        return false;
+      }
+      if (parentIs32 && !outerWrapped && !outerMasked32 &&
+          (bin->op == ShlInt32 || bin->op == ShrUInt32)) {
+        Index shift = c->value.geti32() & 31;
+        auto* wrap = bin->left->dynCast<Unary>();
+        if (shift == 0 || !wrap || wrap->op != WrapInt64) {
+          return false;
+        }
+        auto* unmasked = stripMask32(wrap->value);
+        arm.unmaskedBase = unmasked ? unmasked : wrap->value;
+        arm.shift = shift;
+        arm.isLeft = bin->op == ShlInt32;
+        arm.maskedTo32 = true;
+        arm.inputTruncatedTo32 = true;
+        return true;
+      }
+      if ((!parentIs32 || outerWrapped) &&
+          (bin->op == ShlInt64 || bin->op == ShrUInt64)) {
+        Index shift = c->value.geti64() & 63;
+        if (shift == 0 || shift >= 32) {
+          return false;
+        }
+        auto* unmasked = stripMask32(bin->left);
+        arm.unmaskedBase = unmasked ? unmasked : bin->left;
+        arm.shift = shift;
+        arm.isLeft = bin->op == ShlInt64;
+        arm.maskedTo32 = outerMasked32 || parentIs32;
+        arm.inputTruncatedTo32 = unmasked != nullptr;
+        return true;
+      }
+      return false;
+    };
+
+    ShiftArm leftArm, rightArm;
+    if (!parseArm(orBin->left, leftArm) || !parseArm(orBin->right, rightArm) ||
+        leftArm.isLeft == rightArm.isLeft ||
+        leftArm.shift + rightArm.shift != 32) {
+      return nullptr;
+    }
+    const auto& shlArm = leftArm.isLeft ? leftArm : rightArm;
+    const auto& shrArm = leftArm.isLeft ? rightArm : leftArm;
+    if (!parentIs32 && !low32Only && !shlArm.maskedTo32) {
+      return nullptr;
+    }
+
+    auto fitsUnsigned32 = [&](Expression* expr) {
+      if (stripMask32(expr)) {
+        return true;
+      }
+      ensureLocalInfo();
+      return bits.getMaxBits(expr) <= 32;
+    };
+
+    Expression* input64 = nullptr;
+    auto* tee = leftArm.unmaskedBase->dynCast<LocalSet>();
+    auto* get = rightArm.unmaskedBase->dynCast<LocalGet>();
+    if (tee && tee->isTee() && get && tee->index == get->index) {
+      if (!shrArm.inputTruncatedTo32 && !fitsUnsigned32(tee->value)) {
+        return nullptr;
+      }
+      ensureLocalGraph();
+      const auto& influences = localGraph->getSetInfluences(tee);
+      const auto& sets = localGraph->getSets(get);
+      bool teeOnlyUsedByGet = influences.size() == 1 &&
+                              *influences.begin() == get && sets.size() == 1 &&
+                              *sets.begin() == tee;
+      if (teeOnlyUsedByGet) {
+        auto* unmasked = stripMask32(tee->value);
+        input64 = unmasked ? unmasked : tee->value;
+      } else {
+        input64 = tee;
+      }
+    } else if (ExpressionAnalyzer::equal(leftArm.unmaskedBase,
+                                         rightArm.unmaskedBase) &&
+               !effects(leftArm.unmaskedBase).hasSideEffects()) {
+      if (!shrArm.inputTruncatedTo32 && !fitsUnsigned32(shrArm.unmaskedBase)) {
+        return nullptr;
+      }
+      input64 = leftArm.unmaskedBase;
+    } else {
+      return nullptr;
+    }
+
+    auto* rotl = builder.makeBinary(
+      RotLInt32,
+      builder.makeUnary(WrapInt64, input64),
+      builder.makeConst(Literal(int32_t(shlArm.shift))));
+    return parentIs32 ? static_cast<Expression*>(rotl)
+                      : builder.makeUnary(ExtendUInt32, rotl);
+  }
+
+  bool synthesizeRotates32(Expression** rootp) {
+    if (getPassOptions().targetJS) {
+      return false;
+    }
+    bool changed = false;
+    Builder builder(*getModule());
+    SmallVector<std::pair<Expression**, uint64_t>, 32> stack;
+    stack.emplace_back(rootp, kFullMask64);
+    while (!stack.empty()) {
+      auto [currp, demandedMask] = stack.back();
+      stack.pop_back();
+      auto* curr = *currp;
+      if (auto* bin = curr->dynCast<Binary>();
+          bin && (bin->op == OrInt64 || bin->op == OrInt32)) {
+        bool low32Only = (demandedMask & ~uint64_t(0xFFFFFFFF)) == 0;
+        if (auto* rot = trySynthesizeRotate32(bin, low32Only, builder)) {
+          *currp = rot;
+          changed = true;
+          auto* rotBin = rot->dynCast<Unary>()
+                           ? rot->cast<Unary>()->value->cast<Binary>()
+                           : rot->cast<Binary>();
+          stack.emplace_back(&rotBin->left->cast<Unary>()->value, 0xFFFFFFFFu);
+          continue;
+        }
+      }
+      forEachDemandedChild(
+        curr, demandedMask, [&](Expression** cp, uint64_t m) {
+          stack.emplace_back(cp, m);
+        });
+    }
+    return changed;
   }
 
   // Given an i32.wrap_i64 operation, see if we can eliminate it or push it
@@ -793,10 +1041,6 @@ private:
                 break;
               }
             }
-            // TODO: Match 32-bit rotate idioms such as
-            // (x << C) | (x >>> (32 - C)) (including optional & 0xffffffff
-            // around shl, commuted arms, and local.tee/local.get pairs)
-            // directly into i32.rotl.
             uint32_t leftMask =
               rightC ? (demandedMask & ~uint32_t(rightC->value.geti64()))
                      : demandedMask;

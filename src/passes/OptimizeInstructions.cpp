@@ -796,10 +796,6 @@ struct OptimizeInstructions
         }
       }
       // for or, we can potentially combine
-      // TODO: Synthesize i32.rotl / i64.rotl from (x << C) | (x >>> (W - C))
-      // (for both OrInt32 and OrInt64, including commuted arms,
-      // local.tee/local.get pairs, and masked 32-bit-in-64-bit rotates),
-      // guarded by !getPassOptions().targetJS.
       if (curr->op == OrInt32) {
         if (auto* ret = combineOr(curr)) {
           return replaceCurrent(ret);
@@ -808,6 +804,11 @@ struct OptimizeInstructions
       // bitwise operations
       // for and and or, we can potentially conditionalize
       if (auto* ret = conditionalizeExpensiveOnBitwise(curr)) {
+        return replaceCurrent(ret);
+      }
+    }
+    if (curr->op == OrInt32 || curr->op == OrInt64) {
+      if (auto* ret = synthesizeRotate(curr)) {
         return replaceCurrent(ret);
       }
     }
@@ -4145,6 +4146,53 @@ private:
     }
 
     return nullptr;
+  }
+
+  // (x << C) | (x >>> (W - C))  ==>  rotl(x, C)
+  // Also matches commuted arms and consecutive local.tee / local.get pairs.
+  Expression* synthesizeRotate(Binary* curr) {
+    assert(curr->op == OrInt32 || curr->op == OrInt64);
+    if (getPassOptions().targetJS || !curr->type.isInteger()) {
+      return nullptr;
+    }
+    auto* left = curr->left->dynCast<Binary>();
+    auto* right = curr->right->dynCast<Binary>();
+    if (!left || !right) {
+      return nullptr;
+    }
+    auto* leftC = left->right->dynCast<Const>();
+    auto* rightC = right->right->dynCast<Const>();
+    if (!leftC || !rightC) {
+      return nullptr;
+    }
+    bool is32 = curr->op == OrInt32;
+    BinaryOp shlOp = is32 ? ShlInt32 : ShlInt64;
+    BinaryOp shrOp = is32 ? ShrUInt32 : ShrUInt64;
+    Index width = is32 ? 32 : 64;
+    Index leftShift = 0;
+    Index rightShift = 0;
+    if (left->op == shlOp && right->op == shrOp) {
+      leftShift = leftC->value.getInteger() & (width - 1);
+      rightShift = rightC->value.getInteger() & (width - 1);
+    } else if (left->op == shrOp && right->op == shlOp) {
+      rightShift = leftC->value.getInteger() & (width - 1);
+      leftShift = rightC->value.getInteger() & (width - 1);
+    } else {
+      return nullptr;
+    }
+    if (leftShift == 0 || leftShift + rightShift != width) {
+      return nullptr;
+    }
+    if (!areMatchingTeeAndGet(left->left, right->left) &&
+        (!ExpressionAnalyzer::equal(left->left, right->left) ||
+         effects(left->left).hasSideEffects())) {
+      return nullptr;
+    }
+    curr->op = is32 ? RotLInt32 : RotLInt64;
+    curr->left = left->left;
+    leftC->value = Literal::makeFromInt32(int32_t(leftShift), curr->type);
+    curr->right = leftC;
+    return curr;
   }
 
   // We can combine `or` operations, e.g.

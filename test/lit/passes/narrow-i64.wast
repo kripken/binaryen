@@ -3986,4 +3986,255 @@
     (call $use64 (local.get $x))
     (drop (i32.wrap_i64 (i64.shr_u (local.get $x) (i64.const 8))))
   )
+
+  ;; 32-bit rotate idioms emulated in i64 synthesize to i32.rotl.
+  ;; CHECK:      (func $rotate-32 (type $17) (param $x i64) (result i64)
+  ;; CHECK-NEXT:  (local $t i64)
+  ;; CHECK-NEXT:  (local $live i64)
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.and
+  ;; CHECK-NEXT:    (i64.extend_i32_u
+  ;; CHECK-NEXT:     (i32.rotl
+  ;; CHECK-NEXT:      (i32.add
+  ;; CHECK-NEXT:       (i32.wrap_i64
+  ;; CHECK-NEXT:        (local.get $x)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:       (i32.const 7)
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:      (i32.const 12)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i64.const 4294967295)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i32.rotl
+  ;; CHECK-NEXT:    (i32.add
+  ;; CHECK-NEXT:     (i32.wrap_i64
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (i32.const 9)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i32.const 21)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.extend_i32_u
+  ;; CHECK-NEXT:    (i32.rotl
+  ;; CHECK-NEXT:     (i32.wrap_i64
+  ;; CHECK-NEXT:      (local.tee $live
+  ;; CHECK-NEXT:       (i64.and
+  ;; CHECK-NEXT:        (local.get $x)
+  ;; CHECK-NEXT:        (i64.const 4294967295)
+  ;; CHECK-NEXT:       )
+  ;; CHECK-NEXT:      )
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (i32.const 7)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (call $use64
+  ;; CHECK-NEXT:   (local.get $live)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (i64.or
+  ;; CHECK-NEXT:   (i64.shl
+  ;; CHECK-NEXT:    (local.tee $t
+  ;; CHECK-NEXT:     (i64.and
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i64.const 4294967295)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i64.const 12)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (i64.shr_u
+  ;; CHECK-NEXT:    (local.get $t)
+  ;; CHECK-NEXT:    (i64.const 20)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  ;; SHRINK:      (func $rotate-32 (type $17) (param $x i64) (result i64)
+  ;; SHRINK-NEXT:  (local $t i64)
+  ;; SHRINK-NEXT:  (local $live i64)
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i64.and
+  ;; SHRINK-NEXT:    (i64.extend_i32_u
+  ;; SHRINK-NEXT:     (i32.rotl
+  ;; SHRINK-NEXT:      (i32.add
+  ;; SHRINK-NEXT:       (i32.wrap_i64
+  ;; SHRINK-NEXT:        (local.get $x)
+  ;; SHRINK-NEXT:       )
+  ;; SHRINK-NEXT:       (i32.const 7)
+  ;; SHRINK-NEXT:      )
+  ;; SHRINK-NEXT:      (i32.const 12)
+  ;; SHRINK-NEXT:     )
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:    (i64.const 4294967295)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i32.rotl
+  ;; SHRINK-NEXT:    (i32.add
+  ;; SHRINK-NEXT:     (i32.wrap_i64
+  ;; SHRINK-NEXT:      (local.get $x)
+  ;; SHRINK-NEXT:     )
+  ;; SHRINK-NEXT:     (i32.const 9)
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:    (i32.const 21)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i64.extend_i32_u
+  ;; SHRINK-NEXT:    (i32.rotl
+  ;; SHRINK-NEXT:     (i32.wrap_i64
+  ;; SHRINK-NEXT:      (local.tee $live
+  ;; SHRINK-NEXT:       (i64.and
+  ;; SHRINK-NEXT:        (local.get $x)
+  ;; SHRINK-NEXT:        (i64.const 4294967295)
+  ;; SHRINK-NEXT:       )
+  ;; SHRINK-NEXT:      )
+  ;; SHRINK-NEXT:     )
+  ;; SHRINK-NEXT:     (i32.const 7)
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (call $use64
+  ;; SHRINK-NEXT:   (local.get $live)
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (i64.or
+  ;; SHRINK-NEXT:   (i64.shl
+  ;; SHRINK-NEXT:    (local.tee $t
+  ;; SHRINK-NEXT:     (i64.and
+  ;; SHRINK-NEXT:      (local.get $x)
+  ;; SHRINK-NEXT:      (i64.const 4294967295)
+  ;; SHRINK-NEXT:     )
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:    (i64.const 12)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:   (i64.shr_u
+  ;; SHRINK-NEXT:    (local.get $t)
+  ;; SHRINK-NEXT:    (i64.const 20)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT: )
+  ;; TNH:      (func $rotate-32 (type $17) (param $x i64) (result i64)
+  ;; TNH-NEXT:  (local $t i64)
+  ;; TNH-NEXT:  (local $live i64)
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i64.and
+  ;; TNH-NEXT:    (i64.extend_i32_u
+  ;; TNH-NEXT:     (i32.rotl
+  ;; TNH-NEXT:      (i32.add
+  ;; TNH-NEXT:       (i32.wrap_i64
+  ;; TNH-NEXT:        (local.get $x)
+  ;; TNH-NEXT:       )
+  ;; TNH-NEXT:       (i32.const 7)
+  ;; TNH-NEXT:      )
+  ;; TNH-NEXT:      (i32.const 12)
+  ;; TNH-NEXT:     )
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:    (i64.const 4294967295)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i32.rotl
+  ;; TNH-NEXT:    (i32.add
+  ;; TNH-NEXT:     (i32.wrap_i64
+  ;; TNH-NEXT:      (local.get $x)
+  ;; TNH-NEXT:     )
+  ;; TNH-NEXT:     (i32.const 9)
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:    (i32.const 21)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i64.extend_i32_u
+  ;; TNH-NEXT:    (i32.rotl
+  ;; TNH-NEXT:     (i32.wrap_i64
+  ;; TNH-NEXT:      (local.tee $live
+  ;; TNH-NEXT:       (i64.and
+  ;; TNH-NEXT:        (local.get $x)
+  ;; TNH-NEXT:        (i64.const 4294967295)
+  ;; TNH-NEXT:       )
+  ;; TNH-NEXT:      )
+  ;; TNH-NEXT:     )
+  ;; TNH-NEXT:     (i32.const 7)
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (call $use64
+  ;; TNH-NEXT:   (local.get $live)
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (i64.or
+  ;; TNH-NEXT:   (i64.shl
+  ;; TNH-NEXT:    (local.tee $t
+  ;; TNH-NEXT:     (i64.and
+  ;; TNH-NEXT:      (local.get $x)
+  ;; TNH-NEXT:      (i64.const 4294967295)
+  ;; TNH-NEXT:     )
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:    (i64.const 12)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:   (i64.shr_u
+  ;; TNH-NEXT:    (local.get $t)
+  ;; TNH-NEXT:    (i64.const 20)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT: )
+  (func $rotate-32 (param $x i64) (result i64)
+    (local $t i64)
+    (local $live i64)
+    ;; MD5 pattern: dead local.tee with & 0xffffffff is dropped.
+    (drop
+      (i64.and
+        (i64.or
+          (i64.and
+            (i64.shl
+              (local.tee $t
+                (i64.and (i64.add (local.get $x) (i64.const 7)) (i64.const 0xffffffff))
+              )
+              (i64.const 12)
+            )
+            (i64.const 0xffffffff)
+          )
+          (i64.shr_u (local.get $t) (i64.const 20))
+        )
+        (i64.const 0xffffffff)
+      )
+    )
+    ;; Mixed wrapped i32.or pattern.
+    (drop
+      (i32.or
+        (i32.shl
+          (i32.wrap_i64
+            (local.tee $t
+              (i64.and (i64.add (local.get $x) (i64.const 9)) (i64.const 0xffffffff))
+            )
+          )
+          (i32.const 21)
+        )
+        (i32.wrap_i64 (i64.shr_u (local.get $t) (i64.const 11)))
+      )
+    )
+    ;; Live local.tee must preserve the assignment (including its 32-bit mask).
+    (drop
+      (i64.or
+        (i64.and
+          (i64.shl
+            (local.tee $live
+              (i64.and (local.get $x) (i64.const 0xffffffff))
+            )
+            (i64.const 7)
+          )
+          (i64.const 0xffffffff)
+        )
+        (i64.shr_u (local.get $live) (i64.const 25))
+      )
+    )
+    (call $use64 (local.get $live))
+    ;; Unmasked i64.shl when upper 32 bits ARE demanded must not synthesize.
+    (i64.or
+      (i64.shl (local.tee $t (i64.and (local.get $x) (i64.const 0xffffffff))) (i64.const 12))
+      (i64.shr_u (local.get $t) (i64.const 20))
+    )
+  )
 )
