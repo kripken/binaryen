@@ -25,8 +25,12 @@
 //
 
 #include <limits>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <ir/bits.h>
+#include <ir/branch-utils.h>
 #include <ir/effects.h>
 #include <pass.h>
 #include <support/small_vector.h>
@@ -150,6 +154,48 @@ private:
       return leftNotMin || rightNotNegOne;
     };
 
+    // Lazily scan branches inside wrap->value only if we encounter a named
+    // Block, to avoid any overhead in the common case and avoid quadratic
+    // rescans on nested blocks.
+    struct NamedBlockScanner
+      : public ExpressionStackWalker<
+          NamedBlockScanner,
+          UnifiedExpressionVisitor<NamedBlockScanner>> {
+      std::unordered_map<Name, SmallVector<Break*, 2>> breaks;
+      std::unordered_set<Name> invalidTargets;
+
+      void visitExpression(Expression* curr) {
+        if (auto* br = curr->dynCast<Break>()) {
+          if (!br->value) {
+            invalidTargets.insert(br->name);
+            return;
+          }
+          if (br->condition) {
+            // Conditional br_if falls through with its value if not taken, so
+            // we can only change its value type if it is immediately dropped.
+            auto* parent = getParent();
+            if (!parent || !parent->is<Drop>()) {
+              invalidTargets.insert(br->name);
+              return;
+            }
+          }
+          breaks[br->name].push_back(br);
+          return;
+        }
+        // Any other construct targeting a label (Switch, TryTable, Resume,
+        // BrOn, etc.) prevents changing that block's result type.
+        BranchUtils::operateOnScopeNameUses(
+          curr, [&](Name& name) { invalidTargets.insert(name); });
+      }
+    };
+    std::optional<NamedBlockScanner> namedBlocks;
+    auto ensureNamedBlocks = [&]() {
+      if (!namedBlocks) {
+        namedBlocks.emplace();
+        namedBlocks->walk(wrap->value);
+      }
+    };
+
     enum class Action : uint8_t {
       Wrap,
       Const,
@@ -157,6 +203,13 @@ private:
       Unary,
       Binary,
       ShrS31,
+      Load,
+      ArrayLoad,
+      SIMDExtract,
+      Block,
+      // Simply update curr->type to Type::i32 (Select, If, Loop, TryTable,
+      // Try, AtomicRMW, AtomicCmpxchg).
+      SetTypeI32,
     };
 
     struct Node {
@@ -391,6 +444,105 @@ private:
           default:
             break;
         }
+      } else if (auto* load = curr->dynCast<Load>()) {
+        if (load->bytes <= 4 ||
+            (!load->isAtomic() && getPassOptions().trapsNeverHappen)) {
+          finish(Action::Load, 0, 1, 0, 0);
+        }
+      } else if (auto* load = curr->dynCast<ArrayLoad>()) {
+        if (load->bytes <= 4 || getPassOptions().trapsNeverHappen) {
+          finish(Action::ArrayLoad, 0, 1, 0, 0);
+        }
+      } else if (auto* rmw = curr->dynCast<AtomicRMW>()) {
+        if (rmw->bytes <= 4) {
+          Index first = nodes.size();
+          nodes.emplace_back(&rmw->value);
+          finish(Action::SetTypeI32, 0, 1, first, 1);
+        }
+      } else if (auto* cmpxchg = curr->dynCast<AtomicCmpxchg>()) {
+        if (cmpxchg->bytes <= 4) {
+          Index first = nodes.size();
+          nodes.emplace_back(&cmpxchg->expected);
+          nodes.emplace_back(&cmpxchg->replacement);
+          finish(Action::SetTypeI32, 0, 1, first, 2);
+        }
+      } else if (auto* extract = curr->dynCast<SIMDExtract>()) {
+        if (extract->op == ExtractLaneVecI64x2) {
+          finish(Action::SIMDExtract, 0, 1, 0, 0);
+        }
+      } else if (auto* select = curr->dynCast<Select>()) {
+        Index first = nodes.size();
+        nodes.emplace_back(&select->ifTrue);
+        nodes.emplace_back(&select->ifFalse);
+        finish(Action::SetTypeI32, 0, 0, first, 2);
+      } else if (auto* iff = curr->dynCast<If>()) {
+        Index first = nodes.size();
+        if (iff->ifTrue->type == Type::i64) {
+          nodes.emplace_back(&iff->ifTrue);
+        }
+        if (iff->ifFalse && iff->ifFalse->type == Type::i64) {
+          nodes.emplace_back(&iff->ifFalse);
+        }
+        Index count = nodes.size() - first;
+        if (count > 0) {
+          finish(Action::SetTypeI32, 0, 0, first, count);
+        }
+      } else if (auto* block = curr->dynCast<Block>()) {
+        if (!block->list.empty()) {
+          if (!block->name.is()) {
+            if (block->list.back()->type == Type::i64) {
+              Index first = nodes.size();
+              nodes.emplace_back(&block->list.back());
+              finish(Action::Block, 0, 0, first, 1);
+            }
+          } else {
+            ensureNamedBlocks();
+            if (!namedBlocks->invalidTargets.count(block->name)) {
+              Index first = nodes.size();
+              if (block->list.back()->type == Type::i64) {
+                nodes.emplace_back(&block->list.back());
+              }
+              auto it = namedBlocks->breaks.find(block->name);
+              if (it != namedBlocks->breaks.end()) {
+                for (auto* br : it->second) {
+                  if (br->value->type == Type::i64) {
+                    nodes.emplace_back(&br->value);
+                  }
+                }
+              }
+              Index count = nodes.size() - first;
+              if (count > 0) {
+                finish(Action::Block, 0, 0, first, count);
+              }
+            }
+          }
+        }
+      } else if (auto* loop = curr->dynCast<Loop>()) {
+        if (loop->body->type == Type::i64) {
+          Index first = nodes.size();
+          nodes.emplace_back(&loop->body);
+          finish(Action::SetTypeI32, 0, 0, first, 1);
+        }
+      } else if (auto* tryTable = curr->dynCast<TryTable>()) {
+        if (tryTable->body->type == Type::i64) {
+          Index first = nodes.size();
+          nodes.emplace_back(&tryTable->body);
+          finish(Action::SetTypeI32, 0, 0, first, 1);
+        }
+      } else if (auto* try_ = curr->dynCast<Try>()) {
+        Index first = nodes.size();
+        if (try_->body->type == Type::i64) {
+          nodes.emplace_back(&try_->body);
+        }
+        for (auto& catchBody : try_->catchBodies) {
+          if (catchBody->type == Type::i64) {
+            nodes.emplace_back(&catchBody);
+          }
+        }
+        Index count = nodes.size() - first;
+        if (count > 0) {
+          finish(Action::SetTypeI32, 0, 0, first, count);
+        }
       }
     }
 
@@ -487,6 +639,60 @@ private:
           auto* c = binary->right->cast<Const>();
           c->value = Literal(int32_t(31));
           c->type = Type::i32;
+          break;
+        }
+        case Action::Load: {
+          auto* load = (*node.currp)->cast<Load>();
+          if (load->bytes == 8) {
+            load->bytes = 4;
+            if (load->align > 4) {
+              load->align = 4;
+            }
+          }
+          if (load->bytes == 4) {
+            load->signed_ = false;
+          }
+          load->type = Type::i32;
+          break;
+        }
+        case Action::ArrayLoad: {
+          auto* load = (*node.currp)->cast<ArrayLoad>();
+          if (load->bytes == 8) {
+            load->bytes = 4;
+            if (load->align > 4) {
+              load->align = 4;
+            }
+          }
+          if (load->bytes == 4) {
+            load->signed_ = false;
+          }
+          load->type = Type::i32;
+          break;
+        }
+        case Action::SIMDExtract: {
+          auto* extract = (*node.currp)->cast<SIMDExtract>();
+          extract->op = ExtractLaneVecI32x4;
+          extract->index *= 2;
+          extract->type = Type::i32;
+          break;
+        }
+        case Action::Block: {
+          auto* block = (*node.currp)->cast<Block>();
+          block->type = Type::i32;
+          if (block->name.is()) {
+            auto it = namedBlocks->breaks.find(block->name);
+            if (it != namedBlocks->breaks.end()) {
+              for (auto* br : it->second) {
+                if (br->type == Type::i64) {
+                  br->type = Type::i32;
+                }
+              }
+            }
+          }
+          break;
+        }
+        case Action::SetTypeI32: {
+          (*node.currp)->type = Type::i32;
           break;
         }
       }
