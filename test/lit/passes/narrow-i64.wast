@@ -16,6 +16,10 @@
   ;; SHRINK:      (import "env" "nop" (func $nop (type $6)))
   ;; TNH:      (import "env" "nop" (func $nop (type $6)))
   (import "env" "nop" (func $nop))
+  ;; CHECK:      (import "env" "use64" (func $use64 (type $0) (param i64)))
+  ;; SHRINK:      (import "env" "use64" (func $use64 (type $0) (param i64)))
+  ;; TNH:      (import "env" "use64" (func $use64 (type $0) (param i64)))
+  (import "env" "use64" (func $use64 (param i64)))
   ;; CHECK:      (memory $0 1 1 shared)
   ;; SHRINK:      (memory $0 1 1 shared)
   ;; TNH:      (memory $0 1 1 shared)
@@ -767,10 +771,7 @@
   ;; CHECK-NEXT:   )
   ;; CHECK-NEXT:  )
   ;; CHECK-NEXT:  (drop
-  ;; CHECK-NEXT:   (i32.and
-  ;; CHECK-NEXT:    (i32.const 0)
-  ;; CHECK-NEXT:    (i32.const 255)
-  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (i32.const 0)
   ;; CHECK-NEXT:  )
   ;; CHECK-NEXT: )
   ;; SHRINK:      (func $demanded-bits-arith (type $0) (param $x i64)
@@ -791,10 +792,7 @@
   ;; SHRINK-NEXT:   )
   ;; SHRINK-NEXT:  )
   ;; SHRINK-NEXT:  (drop
-  ;; SHRINK-NEXT:   (i32.and
-  ;; SHRINK-NEXT:    (i32.const 0)
-  ;; SHRINK-NEXT:    (i32.const 255)
-  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:   (i32.const 0)
   ;; SHRINK-NEXT:  )
   ;; SHRINK-NEXT: )
   ;; TNH:      (func $demanded-bits-arith (type $0) (param $x i64)
@@ -815,10 +813,7 @@
   ;; TNH-NEXT:   )
   ;; TNH-NEXT:  )
   ;; TNH-NEXT:  (drop
-  ;; TNH-NEXT:   (i32.and
-  ;; TNH-NEXT:    (i32.const 0)
-  ;; TNH-NEXT:    (i32.const 255)
-  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:   (i32.const 0)
   ;; TNH-NEXT:  )
   ;; TNH-NEXT: )
   (func $demanded-bits-arith (param $x i64)
@@ -2595,14 +2590,12 @@
   ;; CHECK-NEXT:   )
   ;; CHECK-NEXT:  )
   ;; CHECK-NEXT:  (drop
-  ;; CHECK-NEXT:   (select
-  ;; CHECK-NEXT:    (i32.wrap_i64
+  ;; CHECK-NEXT:   (i32.wrap_i64
+  ;; CHECK-NEXT:    (select
   ;; CHECK-NEXT:     (local.get $x)
-  ;; CHECK-NEXT:    )
-  ;; CHECK-NEXT:    (i32.wrap_i64
   ;; CHECK-NEXT:     (local.get $y)
+  ;; CHECK-NEXT:     (local.get $c)
   ;; CHECK-NEXT:    )
-  ;; CHECK-NEXT:    (local.get $c)
   ;; CHECK-NEXT:   )
   ;; CHECK-NEXT:  )
   ;; CHECK-NEXT:  (drop
@@ -2769,14 +2762,12 @@
   ;; SHRINK-NEXT:   )
   ;; SHRINK-NEXT:  )
   ;; SHRINK-NEXT:  (drop
-  ;; SHRINK-NEXT:   (select
-  ;; SHRINK-NEXT:    (i32.wrap_i64
+  ;; SHRINK-NEXT:   (i32.wrap_i64
+  ;; SHRINK-NEXT:    (select
   ;; SHRINK-NEXT:     (local.get $x)
-  ;; SHRINK-NEXT:    )
-  ;; SHRINK-NEXT:    (i32.wrap_i64
   ;; SHRINK-NEXT:     (local.get $y)
+  ;; SHRINK-NEXT:     (local.get $c)
   ;; SHRINK-NEXT:    )
-  ;; SHRINK-NEXT:    (local.get $c)
   ;; SHRINK-NEXT:   )
   ;; SHRINK-NEXT:  )
   ;; SHRINK-NEXT:  (drop
@@ -2943,14 +2934,12 @@
   ;; TNH-NEXT:   )
   ;; TNH-NEXT:  )
   ;; TNH-NEXT:  (drop
-  ;; TNH-NEXT:   (select
-  ;; TNH-NEXT:    (i32.wrap_i64
+  ;; TNH-NEXT:   (i32.wrap_i64
+  ;; TNH-NEXT:    (select
   ;; TNH-NEXT:     (local.get $x)
-  ;; TNH-NEXT:    )
-  ;; TNH-NEXT:    (i32.wrap_i64
   ;; TNH-NEXT:     (local.get $y)
+  ;; TNH-NEXT:     (local.get $c)
   ;; TNH-NEXT:    )
-  ;; TNH-NEXT:    (local.get $c)
   ;; TNH-NEXT:   )
   ;; TNH-NEXT:  )
   ;; TNH-NEXT:  (drop
@@ -3444,5 +3433,353 @@
         )
       )
     )
+  )
+
+  ;; Tree-level 64-bit backward demanded-bits simplification without wrap_i64.
+  ;; CHECK:      (func $demanded-bits-64 (type $16) (param $p i32) (param $x i64) (param $y i64) (param $s i64)
+  ;; CHECK-NEXT:  (local $t i64)
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.and
+  ;; CHECK-NEXT:    (i64.add
+  ;; CHECK-NEXT:     (i64.xor
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i64.const -1)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (i64.shl
+  ;; CHECK-NEXT:      (local.get $y)
+  ;; CHECK-NEXT:      (i64.const 12)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i64.const 4294967295)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.and
+  ;; CHECK-NEXT:    (i64.add
+  ;; CHECK-NEXT:     (i64.shl
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i64.const 10)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (local.get $y)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i64.const 536870911)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.and
+  ;; CHECK-NEXT:    (i64.shl
+  ;; CHECK-NEXT:     (i64.and
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i64.const 262143)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:     (i64.const 10)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i64.const 536870911)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.shl
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (local.get $s)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.shr_u
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i64.const 8)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.shr_s
+  ;; CHECK-NEXT:    (i64.xor
+  ;; CHECK-NEXT:     (local.get $x)
+  ;; CHECK-NEXT:     (i64.const -9223372036854775808)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i64.const 8)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (i64.store32
+  ;; CHECK-NEXT:   (local.get $p)
+  ;; CHECK-NEXT:   (i64.add
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i64.const 1)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (i64.store8
+  ;; CHECK-NEXT:   (local.get $p)
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.and
+  ;; CHECK-NEXT:    (local.tee $t
+  ;; CHECK-NEXT:     (i64.and
+  ;; CHECK-NEXT:      (local.get $x)
+  ;; CHECK-NEXT:      (i64.const 4294967295)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i64.const 4294967295)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (call $use64
+  ;; CHECK-NEXT:   (local.get $t)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  ;; SHRINK:      (func $demanded-bits-64 (type $16) (param $p i32) (param $x i64) (param $y i64) (param $s i64)
+  ;; SHRINK-NEXT:  (local $t i64)
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i64.and
+  ;; SHRINK-NEXT:    (i64.add
+  ;; SHRINK-NEXT:     (i64.xor
+  ;; SHRINK-NEXT:      (local.get $x)
+  ;; SHRINK-NEXT:      (i64.const -1)
+  ;; SHRINK-NEXT:     )
+  ;; SHRINK-NEXT:     (i64.shl
+  ;; SHRINK-NEXT:      (local.get $y)
+  ;; SHRINK-NEXT:      (i64.const 12)
+  ;; SHRINK-NEXT:     )
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:    (i64.const 4294967295)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i64.and
+  ;; SHRINK-NEXT:    (i64.add
+  ;; SHRINK-NEXT:     (i64.shl
+  ;; SHRINK-NEXT:      (local.get $x)
+  ;; SHRINK-NEXT:      (i64.const 10)
+  ;; SHRINK-NEXT:     )
+  ;; SHRINK-NEXT:     (local.get $y)
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:    (i64.const 536870911)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i64.and
+  ;; SHRINK-NEXT:    (i64.shl
+  ;; SHRINK-NEXT:     (i64.and
+  ;; SHRINK-NEXT:      (local.get $x)
+  ;; SHRINK-NEXT:      (i64.const 262143)
+  ;; SHRINK-NEXT:     )
+  ;; SHRINK-NEXT:     (i64.const 10)
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:    (i64.const 536870911)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i64.shl
+  ;; SHRINK-NEXT:    (local.get $x)
+  ;; SHRINK-NEXT:    (local.get $s)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i64.shr_u
+  ;; SHRINK-NEXT:    (local.get $x)
+  ;; SHRINK-NEXT:    (i64.const 8)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i64.shr_s
+  ;; SHRINK-NEXT:    (i64.xor
+  ;; SHRINK-NEXT:     (local.get $x)
+  ;; SHRINK-NEXT:     (i64.const -9223372036854775808)
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:    (i64.const 8)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (i64.store32
+  ;; SHRINK-NEXT:   (local.get $p)
+  ;; SHRINK-NEXT:   (i64.add
+  ;; SHRINK-NEXT:    (local.get $x)
+  ;; SHRINK-NEXT:    (i64.const 1)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (i64.store8
+  ;; SHRINK-NEXT:   (local.get $p)
+  ;; SHRINK-NEXT:   (local.get $x)
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i64.and
+  ;; SHRINK-NEXT:    (local.tee $t
+  ;; SHRINK-NEXT:     (i64.and
+  ;; SHRINK-NEXT:      (local.get $x)
+  ;; SHRINK-NEXT:      (i64.const 4294967295)
+  ;; SHRINK-NEXT:     )
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:    (i64.const 4294967295)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (call $use64
+  ;; SHRINK-NEXT:   (local.get $t)
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT: )
+  ;; TNH:      (func $demanded-bits-64 (type $16) (param $p i32) (param $x i64) (param $y i64) (param $s i64)
+  ;; TNH-NEXT:  (local $t i64)
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i64.and
+  ;; TNH-NEXT:    (i64.add
+  ;; TNH-NEXT:     (i64.xor
+  ;; TNH-NEXT:      (local.get $x)
+  ;; TNH-NEXT:      (i64.const -1)
+  ;; TNH-NEXT:     )
+  ;; TNH-NEXT:     (i64.shl
+  ;; TNH-NEXT:      (local.get $y)
+  ;; TNH-NEXT:      (i64.const 12)
+  ;; TNH-NEXT:     )
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:    (i64.const 4294967295)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i64.and
+  ;; TNH-NEXT:    (i64.add
+  ;; TNH-NEXT:     (i64.shl
+  ;; TNH-NEXT:      (local.get $x)
+  ;; TNH-NEXT:      (i64.const 10)
+  ;; TNH-NEXT:     )
+  ;; TNH-NEXT:     (local.get $y)
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:    (i64.const 536870911)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i64.and
+  ;; TNH-NEXT:    (i64.shl
+  ;; TNH-NEXT:     (i64.and
+  ;; TNH-NEXT:      (local.get $x)
+  ;; TNH-NEXT:      (i64.const 262143)
+  ;; TNH-NEXT:     )
+  ;; TNH-NEXT:     (i64.const 10)
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:    (i64.const 536870911)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i64.shl
+  ;; TNH-NEXT:    (local.get $x)
+  ;; TNH-NEXT:    (local.get $s)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i64.shr_u
+  ;; TNH-NEXT:    (local.get $x)
+  ;; TNH-NEXT:    (i64.const 8)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i64.shr_s
+  ;; TNH-NEXT:    (i64.xor
+  ;; TNH-NEXT:     (local.get $x)
+  ;; TNH-NEXT:     (i64.const -9223372036854775808)
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:    (i64.const 8)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (i64.store32
+  ;; TNH-NEXT:   (local.get $p)
+  ;; TNH-NEXT:   (i64.add
+  ;; TNH-NEXT:    (local.get $x)
+  ;; TNH-NEXT:    (i64.const 1)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (i64.store8
+  ;; TNH-NEXT:   (local.get $p)
+  ;; TNH-NEXT:   (local.get $x)
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i64.and
+  ;; TNH-NEXT:    (local.tee $t
+  ;; TNH-NEXT:     (i64.and
+  ;; TNH-NEXT:      (local.get $x)
+  ;; TNH-NEXT:      (i64.const 4294967295)
+  ;; TNH-NEXT:     )
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:    (i64.const 4294967295)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (call $use64
+  ;; TNH-NEXT:   (local.get $t)
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT: )
+  (func $demanded-bits-64 (param $p i32) (param $x i64) (param $y i64) (param $s i64)
+    (local $t i64)
+    ;; Nested & 0xffffffff masks (MD5 pattern) are stripped under an outer mask.
+    (drop
+      (i64.and
+        (i64.add
+          (i64.and
+            (i64.xor (local.get $x) (i64.const -1))
+            (i64.const 0xffffffff)
+          )
+          (i64.and
+            (i64.shl (local.get $y) (i64.const 12))
+            (i64.const 0xffffffff)
+          )
+        )
+        (i64.const 0xffffffff)
+      )
+    )
+    ;; Jenkins-hash pattern: (0x1fffffff >> 10) == 0x7ffff drops the inner mask.
+    (drop
+      (i64.and
+        (i64.add
+          (i64.shl
+            (i64.and (local.get $x) (i64.const 0x7ffff))
+            (i64.const 10)
+          )
+          (local.get $y)
+        )
+        (i64.const 0x1fffffff)
+      )
+    )
+    ;; Narrower outer mask shifted right does not drop a needed inner mask bit.
+    (drop
+      (i64.and
+        (i64.shl
+          (i64.and (local.get $x) (i64.const 0x3ffff))
+          (i64.const 10)
+        )
+        (i64.const 0x1fffffff)
+      )
+    )
+    ;; Variable 64-bit shift strips redundant & 63 on shift count.
+    (drop
+      (i64.shl
+        (local.get $x)
+        (i64.and (local.get $s) (i64.const 63))
+      )
+    )
+    ;; Right shift drops bits shifted out the bottom.
+    (drop
+      (i64.shr_u
+        (i64.or (local.get $x) (i64.const 0xff))
+        (i64.const 8)
+      )
+    )
+    ;; Signed right shift preserves bit 63 when output depends on the sign bit.
+    (drop
+      (i64.shr_s
+        (i64.xor (local.get $x) (i64.const 0x8000000000000000))
+        (i64.const 8)
+      )
+    )
+    ;; Narrow i64 store drops redundant outer mask on stored value.
+    (i64.store32
+      (local.get $p)
+      (i64.and (i64.add (local.get $x) (i64.const 1)) (i64.const 0xffffffff))
+    )
+    (i64.store8
+      (local.get $p)
+      (i64.and (local.get $x) (i64.const 0xff))
+    )
+    ;; Do not drop mask inside local.tee whose value may be read elsewhere.
+    (drop
+      (i64.and
+        (local.tee $t
+          (i64.and (local.get $x) (i64.const 0xffffffff))
+        )
+        (i64.const 0xffffffff)
+      )
+    )
+    (call $use64 (local.get $t))
   )
 )

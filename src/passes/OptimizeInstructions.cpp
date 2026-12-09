@@ -692,11 +692,6 @@ struct OptimizeInstructions
           // A mask of more bits than can be present is not needed.
           return replaceCurrent(left);
         }
-        // TODO: Forward getMaxBits cannot remove masks whose input genuinely
-        // sets upper bits that no consumer ever observes (e.g. redundant inner
-        // & 0xffffffff masks in i64-emulated 32-bit math). Add tree-level
-        // backward simplifyDemandedBits here or generalize NarrowI64's
-        // demanded-bits analysis to 64-bit constant-masked roots.
       }
       // some math operations have trivial results
       if (auto* ret = optimizeWithConstantOnRight(curr)) {
