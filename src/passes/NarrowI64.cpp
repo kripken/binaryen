@@ -27,20 +27,15 @@
 // https://github.com/WebAssembly/binaryen/issues/5004):
 // - Narrow subtrees rooted at i64.and(..., <= 0xffffffff) to i32 followed by
 //   i64.extend_i32_u when profitable.
-// - Track local.get/local.set/local.tee with LocalGraph instead of treating
-//   them as opaque i64 leaves: compute per-def demanded masks as the bitwise
-//   OR of reaching uses (avoiding coalesce-locals poisoning when one local
-//   holds both 64-bit indices and 32-bit math), and narrow single-def
-//   i64.extend_i32_u locals and 32-bit def-use live ranges (including
-//   local.tee intermediates and values stored across bounds checks/branches)
-//   to i32 locals.
 //
 
+#include <deque>
 #include <limits>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include <ir/bits.h>
 #include <ir/branch-utils.h>
@@ -277,6 +272,9 @@ struct NarrowI64 : public WalkerPass<ExpressionStackWalker<NarrowI64>> {
     if (synthesizeRotates32(&func->body)) {
       resetLocalAnalysis();
     }
+    if (optimizeLocals(func)) {
+      resetLocalAnalysis();
+    }
     Super::doWalkFunction(func);
   }
 
@@ -325,11 +323,14 @@ private:
     return currKeptBits > 0 && currKeptBits <= keptBits;
   }
 
-  // Propagate 64-bit demanded masks top-down within expression trees to strip
-  // i64 operations that are identities on the demanded bits (such as redundant
-  // inner `& 0xffffffff` or `& 0x7ffff` masks) and fold pure subexpressions
-  // that are constant on the demanded bits.
-  void simplifyDemandedBits(Expression** rootp) {
+  // Propagate 64-bit demanded masks top-down within expression trees (and into
+  // i64 LocalSets when |setDemanded| is supplied) to strip i64 operations that
+  // are identities on the demanded bits and fold pure subexpressions that are
+  // constant on the demanded bits.
+  bool simplifyDemandedBits(
+    Expression** rootp,
+    const std::unordered_map<LocalSet*, uint64_t>* setDemanded = nullptr) {
+    bool changed = false;
     Builder builder(*getModule());
     SmallVector<std::pair<Expression**, uint64_t>, 32> stack;
     stack.emplace_back(rootp, kFullMask64);
@@ -341,14 +342,33 @@ private:
 
       auto skipTo = [&](Expression* child) {
         *currp = child;
+        changed = true;
         stack.emplace_back(currp, demandedMask);
       };
       auto foldConst = [&](int64_t val) {
         *currp = builder.makeConst(Literal(val));
+        changed = true;
       };
       auto emit = [&](Expression** childp, uint64_t mask) {
         stack.emplace_back(childp, mask);
       };
+
+      if (setDemanded) {
+        if (auto* drop = curr->dynCast<Drop>()) {
+          stack.emplace_back(&drop->value, 0);
+          continue;
+        }
+        if (auto* set = curr->dynCast<LocalSet>()) {
+          uint64_t mask = kFullMask64;
+          if (getFunction()->getLocalType(set->index) == Type::i64) {
+            if (auto it = setDemanded->find(set); it != setDemanded->end()) {
+              mask = it->second;
+            }
+          }
+          stack.emplace_back(&set->value, mask);
+          continue;
+        }
+      }
 
       if (curr->type == Type::i64 && demandedMask != kFullMask64) {
         if (auto* unary = curr->dynCast<Unary>()) {
@@ -507,6 +527,7 @@ private:
       }
       forEachDemandedChild(curr, demandedMask, emit);
     }
+    return changed;
   }
 
   // Synthesize i32.rotl from 32-bit rotates emulated in i64 (including mixed
@@ -671,6 +692,529 @@ private:
         });
     }
     return changed;
+  }
+
+  // Compute per-def 64-bit backward demanded masks across locals via
+  // LocalGraph, strip redundant masks on i64 local.sets/local.tees, and narrow
+  // profitable i64 def-use webs whose uses only demand the low 32 bits into
+  // fresh i32 locals (leaving i32.wrap_i64 / i64.extend_i32_u adapters at web
+  // edges for optimizeWrappedResult to fold away).
+  bool optimizeLocals(Function* func) {
+    bool hasI64Local = false;
+    for (Index i = 0; i < func->getNumLocals(); i++) {
+      if (func->getLocalType(i) == Type::i64) {
+        hasI64Local = true;
+        break;
+      }
+    }
+    if (!hasI64Local) {
+      return false;
+    }
+
+    ensureLocalGraph();
+    const auto& graph = *localGraph;
+    std::unordered_map<LocalSet*, uint64_t> setDemanded;
+    for (auto& [curr, _] : graph.locations) {
+      if (auto* set = curr->dynCast<LocalSet>()) {
+        if (func->getLocalType(set->index) == Type::i64) {
+          setDemanded[set] = 0;
+        }
+      }
+    }
+    if (setDemanded.empty()) {
+      return false;
+    }
+
+    std::unordered_map<Expression*, uint64_t> exprDemanded;
+    std::unordered_map<Expression*, uint8_t> exprUpdates;
+    std::unordered_map<LocalGet*, uint64_t> getDemanded;
+    std::unordered_map<LocalSet*, uint64_t> teeParentDemanded;
+    std::unordered_set<LocalSet*> inQueue;
+    std::deque<LocalSet*> worklist;
+
+    auto enqueue = [&](LocalSet* set) {
+      if (inQueue.insert(set).second) {
+        worklist.push_back(set);
+      }
+    };
+
+    auto propagate = [&](Expression* root, uint64_t initialMask) {
+      if (initialMask == 0) {
+        return;
+      }
+      SmallVector<std::pair<Expression*, uint64_t>, 32> stack;
+      stack.emplace_back(root, initialMask);
+      while (!stack.empty()) {
+        auto [curr, mask] = stack.back();
+        stack.pop_back();
+        if (mask == 0) {
+          continue;
+        }
+        if (auto* get = curr->dynCast<LocalGet>()) {
+          if (get->type == Type::i64) {
+            auto& prev = getDemanded[get];
+            if ((mask & ~prev) != 0) {
+              prev |= mask;
+              for (auto* def : graph.getSets(get)) {
+                if (def) {
+                  enqueue(def);
+                }
+              }
+            }
+          }
+          continue;
+        }
+        if (auto* set = curr->dynCast<LocalSet>()) {
+          if (func->getLocalType(set->index) == Type::i64) {
+            auto& prev = teeParentDemanded[set];
+            if ((mask & ~prev) != 0) {
+              prev |= mask;
+              enqueue(set);
+            }
+          }
+          continue;
+        }
+        if (curr->type != Type::i64) {
+          continue;
+        }
+        auto& prev = exprDemanded[curr];
+        if ((mask & ~prev) == 0) {
+          continue;
+        }
+        uint64_t next = prev | mask;
+        auto& count = exprUpdates[curr];
+        if (count >= 8) {
+          next = (next & ~uint64_t(0xFFFFFFFF)) ? kFullMask64
+                                                : uint64_t(0xFFFFFFFF);
+        } else {
+          count++;
+        }
+        prev = next;
+        forEachDemandedChild(curr, next, [&](Expression** cp, uint64_t cm) {
+          if (cm != 0) {
+            stack.emplace_back(*cp, cm);
+          }
+        });
+      }
+    };
+
+    // Seed all fixed (context-independent) bit demands across the function.
+    SmallVector<Expression*, 32> visitStack;
+    visitStack.push_back(func->body);
+    if (func->body->type == Type::i64) {
+      propagate(func->body, kFullMask64);
+    }
+    while (!visitStack.empty()) {
+      auto* curr = visitStack.back();
+      visitStack.pop_back();
+      if (!curr->is<Drop>() && !curr->is<LocalSet>()) {
+        uint64_t selfMask = curr->type == Type::i64 ? 0 : kFullMask64;
+        forEachDemandedChild(curr, selfMask, [&](Expression** cp, uint64_t cm) {
+          propagate(*cp, cm);
+        });
+      }
+      for (auto* childp : ChildIterator(curr).children) {
+        visitStack.push_back(*childp);
+      }
+    }
+
+    while (!worklist.empty()) {
+      auto* set = worklist.front();
+      worklist.pop_front();
+      inQueue.erase(set);
+      uint64_t mask = teeParentDemanded[set];
+      for (auto* get : graph.getSetInfluences(set)) {
+        if (auto it = getDemanded.find(get); it != getDemanded.end()) {
+          mask |= it->second;
+        }
+      }
+      auto& prev = setDemanded[set];
+      if ((mask & ~prev) == 0) {
+        continue;
+      }
+      prev |= mask;
+      if (set->value->type == Type::i64) {
+        propagate(set->value, prev);
+      }
+    }
+
+    bool changed = simplifyDemandedBits(&func->body, &setDemanded);
+    if (narrowLocalWebs(func, graph, getDemanded, teeParentDemanded)) {
+      changed = true;
+    }
+    return changed;
+  }
+
+  bool
+  narrowLocalWebs(Function* func,
+                  const LocalGraph& graph,
+                  const std::unordered_map<LocalGet*, uint64_t>& getDemanded,
+                  const std::unordered_map<LocalSet*, uint64_t>& teeDemanded) {
+    std::unordered_map<Expression*, Expression*> parentOf;
+    std::unordered_map<Expression*, Index> nodeIds;
+    std::vector<LocalSet*> liveSets;
+    std::vector<LocalGet*> liveGets;
+
+    SmallVector<Expression*, 32> visitStack;
+    visitStack.push_back(func->body);
+    while (!visitStack.empty()) {
+      auto* curr = visitStack.back();
+      visitStack.pop_back();
+      if (auto* set = curr->dynCast<LocalSet>()) {
+        if (func->getLocalType(set->index) == Type::i64) {
+          nodeIds[set] = nodeIds.size();
+          liveSets.push_back(set);
+        }
+      } else if (auto* get = curr->dynCast<LocalGet>()) {
+        if (func->getLocalType(get->index) == Type::i64) {
+          nodeIds[get] = nodeIds.size();
+          liveGets.push_back(get);
+        }
+      }
+      for (auto* childp : ChildIterator(curr).children) {
+        parentOf[*childp] = curr;
+        visitStack.push_back(*childp);
+      }
+    }
+    if (liveSets.empty() || liveGets.empty()) {
+      return false;
+    }
+
+    Index numNodes = nodeIds.size();
+    std::vector<Index> ufParent(numNodes);
+    std::vector<bool> invalid(numNodes, false);
+    for (Index i = 0; i < numNodes; i++) {
+      ufParent[i] = i;
+    }
+    auto findRoot = [&](Index x) {
+      while (ufParent[x] != x) {
+        ufParent[x] = ufParent[ufParent[x]];
+        x = ufParent[x];
+      }
+      return x;
+    };
+    auto unite = [&](Index a, Index b) {
+      a = findRoot(a);
+      b = findRoot(b);
+      if (a != b) {
+        ufParent[b] = a;
+        invalid[a] = invalid[a] || invalid[b];
+      }
+    };
+
+    auto lookupMask = [](const auto& map, auto* key) -> uint64_t {
+      auto it = map.find(key);
+      return it != map.end() ? it->second : 0;
+    };
+
+    for (auto* get : liveGets) {
+      Index gid = nodeIds[get];
+      const auto& sets = graph.getSets(get);
+      if (sets.empty() || get->type != Type::i64 ||
+          (lookupMask(getDemanded, get) & ~uint64_t(0xFFFFFFFF)) != 0) {
+        invalid[findRoot(gid)] = true;
+      }
+      for (auto* set : sets) {
+        if (!set) {
+          if (func->isParam(get->index)) {
+            invalid[findRoot(gid)] = true;
+          }
+          continue;
+        }
+        auto it = nodeIds.find(set);
+        if (it == nodeIds.end()) {
+          invalid[findRoot(gid)] = true;
+        } else {
+          unite(it->second, gid);
+        }
+      }
+    }
+    for (auto* set : liveSets) {
+      Index sid = nodeIds[set];
+      if (set->value->type != Type::i64 ||
+          (set->isTee() &&
+           (set->type != Type::i64 ||
+            (lookupMask(teeDemanded, set) & ~uint64_t(0xFFFFFFFF)) != 0))) {
+        invalid[findRoot(sid)] = true;
+      }
+    }
+
+    struct Web {
+      SmallVector<LocalSet*, 4> sets;
+      SmallVector<LocalGet*, 4> gets;
+      bool active = true;
+    };
+    std::vector<Web> webs;
+    std::unordered_map<Index, Index> rootToWeb;
+    std::unordered_map<LocalSet*, Index> setToWeb;
+    std::unordered_map<LocalGet*, Index> getToWeb;
+    for (auto* set : liveSets) {
+      Index root = findRoot(nodeIds[set]);
+      if (invalid[root]) {
+        continue;
+      }
+      auto [it, inserted] = rootToWeb.emplace(root, webs.size());
+      if (inserted) {
+        webs.emplace_back();
+      }
+      webs[it->second].sets.push_back(set);
+      setToWeb[set] = it->second;
+    }
+    for (auto* get : liveGets) {
+      Index root = findRoot(nodeIds[get]);
+      auto it = rootToWeb.find(root);
+      if (it == rootToWeb.end()) {
+        continue;
+      }
+      webs[it->second].gets.push_back(get);
+      getToWeb[get] = it->second;
+    }
+    if (webs.empty()) {
+      return false;
+    }
+
+    auto isActiveLocal = [&](Expression* curr) {
+      if (auto* g = curr->dynCast<LocalGet>()) {
+        auto it = getToWeb.find(g);
+        return it != getToWeb.end() && webs[it->second].active;
+      }
+      if (auto* s = curr->dynCast<LocalSet>()) {
+        auto it = setToWeb.find(s);
+        return it != setToWeb.end() && webs[it->second].active;
+      }
+      return false;
+    };
+    auto isCheapWrappedLeaf = [&](Expression* curr) {
+      if (curr->is<Const>() || isActiveLocal(curr)) {
+        return true;
+      }
+      if (auto* u = curr->dynCast<Unary>()) {
+        return u->op == ExtendUInt32 || u->op == ExtendSInt32;
+      }
+      return false;
+    };
+    auto isDirectWrap = [&](Expression* curr) {
+      auto it = parentOf.find(curr);
+      if (it == parentOf.end()) {
+        return false;
+      }
+      auto* u = it->second->dynCast<Unary>();
+      return u && u->op == WrapInt64;
+    };
+    auto isNarrowedContext = [&](Expression* curr) {
+      while (true) {
+        auto it = parentOf.find(curr);
+        if (it == parentOf.end()) {
+          return false;
+        }
+        auto* p = it->second;
+        if (p->is<Drop>()) {
+          return true;
+        }
+        if (auto* u = p->dynCast<Unary>()) {
+          if (u->op == WrapInt64) {
+            return true;
+          }
+          if (u->op == ExtendS8Int64 || u->op == ExtendS16Int64 ||
+              u->op == ExtendS32Int64) {
+            curr = p;
+            continue;
+          }
+          return false;
+        }
+        if (auto* s = p->dynCast<LocalSet>()) {
+          auto wit = setToWeb.find(s);
+          return wit != setToWeb.end() && webs[wit->second].active;
+        }
+        if (auto* b = p->dynCast<Binary>()) {
+          switch (b->op) {
+            case AddInt64:
+            case SubInt64:
+            case MulInt64:
+            case AndInt64:
+            case OrInt64:
+            case XorInt64:
+              curr = p;
+              continue;
+            case ShlInt64:
+              if (b->left == curr) {
+                if (auto* c = b->right->dynCast<Const>();
+                    c && (c->value.geti64() & 63) < 32) {
+                  curr = p;
+                  continue;
+                }
+              }
+              return false;
+            default:
+              return false;
+          }
+        }
+        if (auto* sel = p->dynCast<Select>()) {
+          if (sel->condition != curr) {
+            curr = p;
+            continue;
+          }
+          return false;
+        }
+        if (auto* iff = p->dynCast<If>()) {
+          if (iff->condition != curr) {
+            curr = p;
+            continue;
+          }
+          return false;
+        }
+        if (auto* blk = p->dynCast<Block>()) {
+          if (!blk->name.is() && !blk->list.empty() &&
+              blk->list.back() == curr) {
+            curr = p;
+            continue;
+          }
+          return false;
+        }
+        if (p->is<Loop>() || p->is<TryTable>() || p->is<Try>()) {
+          curr = p;
+          continue;
+        }
+        return false;
+      }
+    };
+
+    // Iteratively drop webs that are not profitable to materialize in i32.
+    bool pruned = true;
+    while (pruned) {
+      pruned = false;
+      for (auto& web : webs) {
+        if (!web.active) {
+          continue;
+        }
+        if (web.gets.empty()) {
+          web.active = false;
+          pruned = true;
+          continue;
+        }
+        int delta = 0;
+        bool hasWin = false;
+        for (auto* set : web.sets) {
+          auto* val = set->value;
+          if (auto* u = val->dynCast<Unary>();
+              u && (u->op == ExtendUInt32 || u->op == ExtendSInt32)) {
+            delta -= 1;
+            hasWin = true;
+          } else if (val->is<Const>()) {
+            // Rewrites directly to i32.const.
+          } else if (isActiveLocal(val)) {
+            hasWin = true;
+          } else if (auto* u = val->dynCast<Unary>();
+                     u && (u->op == ExtendS8Int64 || u->op == ExtendS16Int64 ||
+                           u->op == ExtendS32Int64)) {
+            hasWin = true;
+          } else if (auto* b = val->dynCast<Binary>();
+                     b && (b->op == AddInt64 || b->op == SubInt64 ||
+                           b->op == MulInt64 || b->op == AndInt64 ||
+                           b->op == OrInt64 || b->op == XorInt64 ||
+                           (b->op == ShlInt64 && b->right->is<Const>() &&
+                            (b->right->cast<Const>()->value.geti64() & 63) <
+                              32))) {
+            if (!isCheapWrappedLeaf(b->left) && !isCheapWrappedLeaf(b->right)) {
+              delta += 1;
+            }
+            hasWin = true;
+          } else if (auto* load = val->dynCast<Load>();
+                     load && load->bytes <= 4) {
+            hasWin = true;
+          } else if (auto* load = val->dynCast<ArrayLoad>();
+                     load && load->bytes <= 4) {
+            hasWin = true;
+          } else if (auto* ext = val->dynCast<SIMDExtract>();
+                     ext && ext->op == ExtractLaneVecI64x2) {
+            hasWin = true;
+          } else {
+            delta += 1;
+          }
+          if (set->isTee()) {
+            if (isDirectWrap(set)) {
+              delta -= 1;
+              hasWin = true;
+            } else if (!isNarrowedContext(set)) {
+              delta += 1;
+            }
+          }
+        }
+        for (auto* get : web.gets) {
+          if (isDirectWrap(get)) {
+            delta -= 1;
+            hasWin = true;
+          } else if (!isNarrowedContext(get)) {
+            delta += 1;
+          }
+        }
+        if (!(delta < 0 || (delta == 0 && hasWin))) {
+          web.active = false;
+          pruned = true;
+        }
+      }
+    }
+
+    std::unordered_map<LocalSet*, Index> setToNarrow;
+    std::unordered_map<LocalGet*, Index> getToNarrow;
+    for (const auto& web : webs) {
+      if (!web.active) {
+        continue;
+      }
+      Index narrowIdx = Builder::addVar(func, Type::i32);
+      for (auto* set : web.sets) {
+        setToNarrow[set] = narrowIdx;
+      }
+      for (auto* get : web.gets) {
+        getToNarrow[get] = narrowIdx;
+      }
+    }
+    if (setToNarrow.empty()) {
+      return false;
+    }
+
+    struct WebRewriter : PostWalker<WebRewriter> {
+      Builder builder;
+      const std::unordered_map<LocalSet*, Index>& setToNarrow;
+      const std::unordered_map<LocalGet*, Index>& getToNarrow;
+      const std::unordered_map<Expression*, Expression*>& parentOf;
+
+      WebRewriter(Module& wasm,
+                  const std::unordered_map<LocalSet*, Index>& setToNarrow,
+                  const std::unordered_map<LocalGet*, Index>& getToNarrow,
+                  const std::unordered_map<Expression*, Expression*>& parentOf)
+        : builder(wasm), setToNarrow(setToNarrow), getToNarrow(getToNarrow),
+          parentOf(parentOf) {}
+
+      void visitLocalGet(LocalGet* curr) {
+        auto it = getToNarrow.find(curr);
+        if (it == getToNarrow.end()) {
+          return;
+        }
+        curr->index = it->second;
+        curr->type = Type::i32;
+        replaceCurrent(builder.makeUnary(ExtendUInt32, curr));
+      }
+
+      void visitLocalSet(LocalSet* curr) {
+        auto it = setToNarrow.find(curr);
+        if (it == setToNarrow.end()) {
+          return;
+        }
+        curr->index = it->second;
+        curr->value = builder.makeUnary(WrapInt64, curr->value);
+        if (curr->isTee()) {
+          curr->type = Type::i32;
+          auto pit = parentOf.find(curr);
+          if (pit == parentOf.end() || !pit->second->is<Drop>()) {
+            replaceCurrent(builder.makeUnary(ExtendUInt32, curr));
+          }
+        }
+      }
+    };
+    WebRewriter rewriter(*getModule(), setToNarrow, getToNarrow, parentOf);
+    rewriter.walk(func->body);
+    return true;
   }
 
   // Given an i32.wrap_i64 operation, see if we can eliminate it or push it
