@@ -23,6 +23,22 @@
 // wrapped result, we can convert the operations to 32-bit and push i32.wrap_i64
 // down onto remaining i64 leaves.
 //
+// TODO: Remaining opportunities (e.g. Dart MD5/SHA256 i64-emulated 32-bit math,
+// https://github.com/WebAssembly/binaryen/issues/5004):
+// - Trigger from additional roots beyond i32.wrap_i64 and generalize backward
+//   demanded-bits simplification to 64 bits: i64.and with a constant mask (to
+//   strip redundant inner & 0xffffffff masks even when the result stays i64,
+//   and optionally narrow the subtree to i32 followed by i64.extend_i32_u),
+//   i64.shl by a constant, and narrow writes (8/16/32-bit Store/ArrayStore and
+//   packed i8/i16 GC ArraySet/StructSet).
+// - Track local.get/local.set/local.tee with LocalGraph instead of treating
+//   them as opaque i64 leaves: compute per-def demanded masks as the bitwise
+//   OR of reaching uses (avoiding coalesce-locals poisoning when one local
+//   holds both 64-bit indices and 32-bit math), and narrow single-def
+//   i64.extend_i32_u locals and 32-bit def-use live ranges (including
+//   local.tee intermediates and values stored across bounds checks/branches)
+//   to i32 locals.
+//
 
 #include <limits>
 #include <optional>
@@ -238,6 +254,9 @@ private:
     };
 
     SmallVector<Node, 16> nodes;
+    // TODO: Narrow this initial mask when the parent observes fewer than 32
+    // bits (e.g. 8/16-bit Store/ArrayStore, packed i8/i16 ArraySet/StructSet,
+    // constant-masked i32.and, or constant i32.shl).
     nodes.emplace_back(&wrap->value, 0xFFFFFFFFu);
 
     // Step 1: Expand nodes top-down (BFS order). Because children of node i
@@ -352,6 +371,10 @@ private:
                        (uint32_t(leftC->value.geti64()) & lowMask) == 0) {
               skipToChild(&binary->right, demandedMask);
             } else {
+              // TODO: Reassociate op(x, op(y, C)) -> op(op(x, y), C) for
+              // associative/commutative ops (especially i64.add, common in
+              // indexed accesses like wrap(base + (idx + C))) so the outer
+              // constant op can narrow without adding an extra wrap.
               convertBinary(AddInt32, lowMask, lowMask);
             }
             break;
@@ -409,6 +432,8 @@ private:
                 break;
               }
             }
+            // TODO: Once Bits::Provider tracks KnownBits (zero/one masks),
+            // also clear bits known-zero in non-constant peer operands.
             uint32_t leftMask =
               rightC ? (demandedMask & uint32_t(rightC->value.geti64()))
                      : demandedMask;
@@ -443,6 +468,10 @@ private:
                 break;
               }
             }
+            // TODO: Match 32-bit rotate idioms such as
+            // (x << C) | (x >>> (32 - C)) (including optional & 0xffffffff
+            // around shl, commuted arms, and local.tee/local.get pairs)
+            // directly into i32.rotl.
             uint32_t leftMask =
               rightC ? (demandedMask & ~uint32_t(rightC->value.geti64()))
                      : demandedMask;

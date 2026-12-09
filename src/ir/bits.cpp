@@ -464,6 +464,8 @@ Index Provider::getMaxBits(Expression* curr) const {
       return getMaxBits(block->list.back());
     }
   }
+  // TODO: Handle Select, If, unsigned ArrayLoad, and packed unsigned GC
+  // StructGet/ArrayGet.
   switch (curr->type.getBasic()) {
     case Type::i32:
       return 32;
@@ -528,6 +530,12 @@ Index getBitsForType(Type type) {
   return type.getByteSize() * 8;
 }
 
+// TODO: Replace single-pass per-local scanning with per-def fixpoint
+// propagation over LocalGraph:
+// 1. Tracking one merged Info per local lets coalesce-locals poison locals
+//    holding 32-bit math values to 64 bits when reused for 64-bit indices.
+// 2. Calling the free getMaxBits()/getSignExtKeptBits() helpers below (which
+//    use DummyLocalInfoProvider) drops known bits across local-to-local copies.
 struct LocalScanner : PostWalker<LocalScanner> {
   std::vector<LocalInfo::Info>& infos;
   const PassOptions& passOptions;

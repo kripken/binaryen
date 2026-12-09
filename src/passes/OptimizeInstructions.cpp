@@ -692,6 +692,11 @@ struct OptimizeInstructions
           // A mask of more bits than can be present is not needed.
           return replaceCurrent(left);
         }
+        // TODO: Forward getMaxBits cannot remove masks whose input genuinely
+        // sets upper bits that no consumer ever observes (e.g. redundant inner
+        // & 0xffffffff masks in i64-emulated 32-bit math). Add tree-level
+        // backward simplifyDemandedBits here or generalize NarrowI64's
+        // demanded-bits analysis to 64-bit constant-masked roots.
       }
       // some math operations have trivial results
       if (auto* ret = optimizeWithConstantOnRight(curr)) {
@@ -796,6 +801,10 @@ struct OptimizeInstructions
         }
       }
       // for or, we can potentially combine
+      // TODO: Synthesize i32.rotl / i64.rotl from (x << C) | (x >>> (W - C))
+      // (for both OrInt32 and OrInt64, including commuted arms,
+      // local.tee/local.get pairs, and masked 32-bit-in-64-bit rotates),
+      // guarded by !getPassOptions().targetJS.
       if (curr->op == OrInt32) {
         if (auto* ret = combineOr(curr)) {
           return replaceCurrent(ret);

@@ -181,6 +181,10 @@ struct LocalInfo : public LocalInfoProvider {
   Index getSignExtKeptBitsForLocal(LocalGet* get) const override;
 };
 
+// TODO: Generalize getMaxBits (leading zeros only) to full KnownBits
+// { uint64_t zero, one } tracking so callers can track trailing zeros and
+// prove disjoint bitfields (e.g. converting between or and add on
+// non-overlapping shifts, and tightening demanded bits on non-constant and).
 class Provider {
   const LocalInfoProvider& localInfoProvider;
 
