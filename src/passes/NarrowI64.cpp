@@ -92,10 +92,10 @@ private:
   //  int32_t(int64_t(x) + int64_t(10)) => x + int32_t(10)            (also add)
   //  int32_t(y + int64_t(10))          => int32_t(y) + int32_t(10)
   //
-  // We run a bottom-up cost-based DP over the expression tree so we convert
-  // subtrees whenever doing so does not increase the instruction count (or
-  // replaces an expensive 64-bit div/rem when not shrinking), and wrap
-  // remaining i64 leaves.
+  // We propagate a 32-bit demanded-bits mask top-down and run a bottom-up
+  // cost-based DP over the expression tree so we convert subtrees whenever
+  // doing so does not increase the instruction count (or replaces an expensive
+  // 64-bit div/rem when not shrinking), and wrap remaining i64 leaves.
   Expression* optimizeWrappedResult(Unary* wrap) {
     assert(wrap->op == WrapInt64);
 
@@ -131,6 +131,10 @@ private:
         }
       }
     }
+
+    auto maxDemandedBits = [](uint32_t mask) -> Index {
+      return mask ? 32 - Bits::countLeadingZeroes(mask) : 0;
+    };
 
     auto fitsInSigned32 = [&](Expression* curr) -> bool {
       if (auto* c = curr->dynCast<Const>()) {
@@ -214,6 +218,7 @@ private:
 
     struct Node {
       Expression** currp = nullptr;
+      uint32_t demandedMask = 0;
       Action action = Action::Wrap;
       union {
         int32_t constVal = 0;
@@ -228,17 +233,19 @@ private:
       int bestConverted = 0;
 
       Node() = default;
-      explicit Node(Expression** currp) : currp(currp) {}
+      Node(Expression** currp, uint32_t demandedMask)
+        : currp(currp), demandedMask(demandedMask) {}
     };
 
     SmallVector<Node, 16> nodes;
-    nodes.emplace_back(&wrap->value);
+    nodes.emplace_back(&wrap->value, 0xFFFFFFFFu);
 
     // Step 1: Expand nodes top-down (BFS order). Because children of node i
     // are appended contiguously after i, indices [firstChild, firstChild +
     // numChildren) are all > i, so reverse iteration is valid bottom-up order.
     for (Index i = 0; i < nodes.size(); i++) {
       auto* currp = nodes[i].currp;
+      auto demandedMask = nodes[i].demandedMask;
       auto* curr = *currp;
       if (curr->type != Type::i64) {
         continue;
@@ -270,28 +277,40 @@ private:
           case ExtendS32Int64: {
             // Sign-extending from 32 bits does not affect the low 32 bits.
             Index first = nodes.size();
-            nodes.emplace_back(&unary->value);
+            nodes.emplace_back(&unary->value, demandedMask);
             finish(Action::Skip, -1, 1, first, 1);
             break;
           }
           case ExtendS8Int64: {
             Index first = nodes.size();
-            nodes.emplace_back(&unary->value);
-            nodes[i].unaryOp = ExtendS8Int32;
-            finish(Action::Unary, 0, 1, first, 1);
+            if ((demandedMask & 0xFFFFFF00u) == 0) {
+              nodes.emplace_back(&unary->value, demandedMask);
+              finish(Action::Skip, -1, 1, first, 1);
+            } else {
+              nodes.emplace_back(&unary->value,
+                                 (demandedMask & 0xFFu) | 0x80u);
+              nodes[i].unaryOp = ExtendS8Int32;
+              finish(Action::Unary, 0, 1, first, 1);
+            }
             break;
           }
           case ExtendS16Int64: {
             Index first = nodes.size();
-            nodes.emplace_back(&unary->value);
-            nodes[i].unaryOp = ExtendS16Int32;
-            finish(Action::Unary, 0, 1, first, 1);
+            if ((demandedMask & 0xFFFF0000u) == 0) {
+              nodes.emplace_back(&unary->value, demandedMask);
+              finish(Action::Skip, -1, 1, first, 1);
+            } else {
+              nodes.emplace_back(&unary->value,
+                                 (demandedMask & 0xFFFFu) | 0x8000u);
+              nodes[i].unaryOp = ExtendS16Int32;
+              finish(Action::Unary, 0, 1, first, 1);
+            }
             break;
           }
           case PopcntInt64: {
             if (bits.getMaxBits(unary->value) <= 32) {
               Index first = nodes.size();
-              nodes.emplace_back(&unary->value);
+              nodes.emplace_back(&unary->value, 0xFFFFFFFFu);
               nodes[i].unaryOp = PopcntInt32;
               finish(Action::Unary, 0, 1, first, 1);
             }
@@ -301,17 +320,23 @@ private:
             break;
         }
       } else if (auto* binary = curr->dynCast<Binary>()) {
+        auto* leftC = binary->left->dynCast<Const>();
         auto* rightC = binary->right->dynCast<Const>();
-        auto convertBinary = [&](BinaryOp op) {
+        auto maxBitsDemanded = maxDemandedBits(demandedMask);
+        uint32_t lowMask = uint32_t(Bits::lowBitMask(maxBitsDemanded));
+
+        auto convertBinary = [&](BinaryOp op,
+                                 uint32_t leftMask,
+                                 uint32_t rightMask) {
           Index first = nodes.size();
-          nodes.emplace_back(&binary->left);
-          nodes.emplace_back(&binary->right);
+          nodes.emplace_back(&binary->left, leftMask);
+          nodes.emplace_back(&binary->right, rightMask);
           nodes[i].binaryOp = op;
           finish(Action::Binary, 0, 1, first, 2);
         };
-        auto skipToChild = [&](Expression** childp) {
+        auto skipToChild = [&](Expression** childp, uint32_t childMask) {
           Index first = nodes.size();
-          nodes.emplace_back(childp);
+          nodes.emplace_back(childp, childMask);
           finish(Action::Skip, -2, 1, first, 1);
         };
         auto foldToConst = [&](int32_t val) {
@@ -320,37 +345,138 @@ private:
         };
 
         switch (binary->op) {
-          case AddInt64:
-            convertBinary(AddInt32);
+          case AddInt64: {
+            if (rightC && (uint32_t(rightC->value.geti64()) & lowMask) == 0) {
+              skipToChild(&binary->left, demandedMask);
+            } else if (leftC &&
+                       (uint32_t(leftC->value.geti64()) & lowMask) == 0) {
+              skipToChild(&binary->right, demandedMask);
+            } else {
+              convertBinary(AddInt32, lowMask, lowMask);
+            }
             break;
-          case SubInt64:
-            convertBinary(SubInt32);
+          }
+          case SubInt64: {
+            if (rightC && (uint32_t(rightC->value.geti64()) & lowMask) == 0) {
+              skipToChild(&binary->left, demandedMask);
+            } else {
+              convertBinary(SubInt32, lowMask, lowMask);
+            }
             break;
-          case MulInt64:
-            convertBinary(MulInt32);
+          }
+          case MulInt64: {
+            if (rightC && (uint32_t(rightC->value.geti64()) & lowMask) == 0 &&
+                !effects(binary->left).hasSideEffects()) {
+              foldToConst(0);
+            } else if (leftC &&
+                       (uint32_t(leftC->value.geti64()) & lowMask) == 0 &&
+                       !effects(binary->right).hasSideEffects()) {
+              foldToConst(0);
+            } else if (rightC &&
+                       (uint32_t(rightC->value.geti64()) & lowMask) ==
+                         (1u & lowMask)) {
+              skipToChild(&binary->left, demandedMask);
+            } else if (leftC && (uint32_t(leftC->value.geti64()) & lowMask) ==
+                                  (1u & lowMask)) {
+              skipToChild(&binary->right, demandedMask);
+            } else {
+              convertBinary(MulInt32, lowMask, lowMask);
+            }
             break;
-          case AndInt64:
-            convertBinary(AndInt32);
+          }
+          case AndInt64: {
+            if (rightC) {
+              uint32_t mask = uint32_t(rightC->value.geti64());
+              if ((demandedMask & mask) == 0 &&
+                  !effects(binary->left).hasSideEffects()) {
+                foldToConst(0);
+                break;
+              }
+              if ((demandedMask & ~mask) == 0) {
+                skipToChild(&binary->left, demandedMask);
+                break;
+              }
+            }
+            if (leftC) {
+              uint32_t mask = uint32_t(leftC->value.geti64());
+              if ((demandedMask & mask) == 0 &&
+                  !effects(binary->right).hasSideEffects()) {
+                foldToConst(0);
+                break;
+              }
+              if ((demandedMask & ~mask) == 0) {
+                skipToChild(&binary->right, demandedMask);
+                break;
+              }
+            }
+            uint32_t leftMask =
+              rightC ? (demandedMask & uint32_t(rightC->value.geti64()))
+                     : demandedMask;
+            uint32_t rightMask =
+              leftC ? (demandedMask & uint32_t(leftC->value.geti64()))
+                    : demandedMask;
+            convertBinary(AndInt32, leftMask, rightMask);
             break;
-          case OrInt64:
-            convertBinary(OrInt32);
+          }
+          case OrInt64: {
+            if (rightC) {
+              uint32_t mask = uint32_t(rightC->value.geti64());
+              if ((demandedMask & ~mask) == 0 &&
+                  !effects(binary->left).hasSideEffects()) {
+                foldToConst(int32_t(mask));
+                break;
+              }
+              if ((demandedMask & mask) == 0) {
+                skipToChild(&binary->left, demandedMask);
+                break;
+              }
+            }
+            if (leftC) {
+              uint32_t mask = uint32_t(leftC->value.geti64());
+              if ((demandedMask & ~mask) == 0 &&
+                  !effects(binary->right).hasSideEffects()) {
+                foldToConst(int32_t(mask));
+                break;
+              }
+              if ((demandedMask & mask) == 0) {
+                skipToChild(&binary->right, demandedMask);
+                break;
+              }
+            }
+            uint32_t leftMask =
+              rightC ? (demandedMask & ~uint32_t(rightC->value.geti64()))
+                     : demandedMask;
+            uint32_t rightMask =
+              leftC ? (demandedMask & ~uint32_t(leftC->value.geti64()))
+                    : demandedMask;
+            convertBinary(OrInt32, leftMask, rightMask);
             break;
-          case XorInt64:
-            convertBinary(XorInt32);
+          }
+          case XorInt64: {
+            if (rightC && (demandedMask & uint32_t(rightC->value.geti64())) ==
+                            0) {
+              skipToChild(&binary->left, demandedMask);
+            } else if (leftC &&
+                       (demandedMask & uint32_t(leftC->value.geti64())) == 0) {
+              skipToChild(&binary->right, demandedMask);
+            } else {
+              convertBinary(XorInt32, demandedMask, demandedMask);
+            }
             break;
+          }
           case ShlInt64: {
             if (rightC) {
               Index shift = rightC->value.geti64() & 63;
               if (shift == 0) {
-                skipToChild(&binary->left);
-              } else if (shift >= 32 &&
+                skipToChild(&binary->left, demandedMask);
+              } else if (shift >= maxBitsDemanded &&
                          !effects(binary->left).hasSideEffects()) {
                 foldToConst(0);
               } else if (shift < 32) {
-                convertBinary(ShlInt32);
+                convertBinary(ShlInt32, demandedMask >> shift, 0xFFFFFFFFu);
               }
             } else if (bits.getMaxBits(binary->right) <= 5) {
-              convertBinary(ShlInt32);
+              convertBinary(ShlInt32, lowMask, 0x1Fu);
             }
             break;
           }
@@ -358,16 +484,17 @@ private:
             if (rightC) {
               Index shift = rightC->value.geti64() & 63;
               if (shift == 0) {
-                skipToChild(&binary->left);
-              } else if (shift < 32 && bits.getMaxBits(binary->left) <= 32) {
-                convertBinary(ShrUInt32);
+                skipToChild(&binary->left, demandedMask);
+              } else if (shift < 32 && (maxBitsDemanded + shift <= 32 ||
+                                        bits.getMaxBits(binary->left) <= 32)) {
+                convertBinary(ShrUInt32, demandedMask << shift, 0xFFFFFFFFu);
               } else if (shift >= 32 && bits.getMaxBits(binary->left) <= 32 &&
                          !effects(binary->left).hasSideEffects()) {
                 foldToConst(0);
               }
             } else if (bits.getMaxBits(binary->left) <= 32 &&
                        bits.getMaxBits(binary->right) <= 5) {
-              convertBinary(ShrUInt32);
+              convertBinary(ShrUInt32, 0xFFFFFFFFu, 0x1Fu);
             }
             break;
           }
@@ -375,26 +502,27 @@ private:
             if (rightC) {
               Index shift = rightC->value.geti64() & 63;
               if (shift == 0) {
-                skipToChild(&binary->left);
-              } else if (shift < 32 && bits.getMaxBits(binary->left) <= 32) {
-                convertBinary(ShrUInt32);
+                skipToChild(&binary->left, demandedMask);
+              } else if (shift < 32 && (maxBitsDemanded + shift <= 32 ||
+                                        bits.getMaxBits(binary->left) <= 32)) {
+                convertBinary(ShrUInt32, demandedMask << shift, 0xFFFFFFFFu);
               } else if (shift < 32 && fitsInSigned32(binary->left)) {
-                convertBinary(ShrSInt32);
+                convertBinary(ShrSInt32, 0xFFFFFFFFu, 0xFFFFFFFFu);
               } else if (shift >= 32) {
                 if (bits.getMaxBits(binary->left) <= 32 &&
                     !effects(binary->left).hasSideEffects()) {
                   foldToConst(0);
                 } else if (fitsInSigned32(binary->left)) {
                   Index first = nodes.size();
-                  nodes.emplace_back(&binary->left);
+                  nodes.emplace_back(&binary->left, 0xFFFFFFFFu);
                   finish(Action::ShrS31, 0, 1, first, 1);
                 }
               }
             } else if (bits.getMaxBits(binary->right) <= 5) {
               if (bits.getMaxBits(binary->left) <= 32) {
-                convertBinary(ShrUInt32);
+                convertBinary(ShrUInt32, 0xFFFFFFFFu, 0x1Fu);
               } else if (fitsInSigned32(binary->left)) {
-                convertBinary(ShrSInt32);
+                convertBinary(ShrSInt32, 0xFFFFFFFFu, 0x1Fu);
               }
             }
             break;
@@ -402,42 +530,42 @@ private:
           case DivUInt64: {
             if (bits.getMaxBits(binary->left) <= 32 &&
                 bits.getMaxBits(binary->right) <= 32) {
-              convertBinary(DivUInt32);
+              convertBinary(DivUInt32, 0xFFFFFFFFu, 0xFFFFFFFFu);
             }
             break;
           }
           case DivSInt64: {
             if (bits.getMaxBits(binary->left) <= 32 &&
                 bits.getMaxBits(binary->right) <= 32) {
-              convertBinary(DivUInt32);
+              convertBinary(DivUInt32, 0xFFFFFFFFu, 0xFFFFFFFFu);
             } else if (fitsInSigned32(binary->left) &&
                        fitsInSigned32(binary->right) &&
                        cannotOverflowDivS32(binary->left, binary->right)) {
-              convertBinary(DivSInt32);
+              convertBinary(DivSInt32, 0xFFFFFFFFu, 0xFFFFFFFFu);
             }
             break;
           }
           case RemUInt64: {
             if (bits.getMaxBits(binary->left) <= 32 &&
                 bits.getMaxBits(binary->right) <= 32) {
-              convertBinary(RemUInt32);
+              convertBinary(RemUInt32, 0xFFFFFFFFu, 0xFFFFFFFFu);
             }
             break;
           }
           case RemSInt64: {
             if (bits.getMaxBits(binary->left) <= 32 &&
                 bits.getMaxBits(binary->right) <= 32) {
-              convertBinary(RemUInt32);
+              convertBinary(RemUInt32, 0xFFFFFFFFu, 0xFFFFFFFFu);
             } else if (fitsInSigned32(binary->left) &&
                        fitsInSigned32(binary->right)) {
-              convertBinary(RemSInt32);
+              convertBinary(RemSInt32, 0xFFFFFFFFu, 0xFFFFFFFFu);
             }
             break;
           }
           case RotLInt64:
           case RotRInt64: {
             if (rightC && (rightC->value.geti64() & 63) == 0) {
-              skipToChild(&binary->left);
+              skipToChild(&binary->left, demandedMask);
             }
             break;
           }
@@ -456,14 +584,16 @@ private:
       } else if (auto* rmw = curr->dynCast<AtomicRMW>()) {
         if (rmw->bytes <= 4) {
           Index first = nodes.size();
-          nodes.emplace_back(&rmw->value);
+          uint32_t valueMask = uint32_t(Bits::lowBitMask(rmw->bytes * 8));
+          nodes.emplace_back(&rmw->value, valueMask);
           finish(Action::SetTypeI32, 0, 1, first, 1);
         }
       } else if (auto* cmpxchg = curr->dynCast<AtomicCmpxchg>()) {
         if (cmpxchg->bytes <= 4) {
           Index first = nodes.size();
-          nodes.emplace_back(&cmpxchg->expected);
-          nodes.emplace_back(&cmpxchg->replacement);
+          uint32_t valueMask = uint32_t(Bits::lowBitMask(cmpxchg->bytes * 8));
+          nodes.emplace_back(&cmpxchg->expected, valueMask);
+          nodes.emplace_back(&cmpxchg->replacement, valueMask);
           finish(Action::SetTypeI32, 0, 1, first, 2);
         }
       } else if (auto* extract = curr->dynCast<SIMDExtract>()) {
@@ -472,16 +602,16 @@ private:
         }
       } else if (auto* select = curr->dynCast<Select>()) {
         Index first = nodes.size();
-        nodes.emplace_back(&select->ifTrue);
-        nodes.emplace_back(&select->ifFalse);
+        nodes.emplace_back(&select->ifTrue, demandedMask);
+        nodes.emplace_back(&select->ifFalse, demandedMask);
         finish(Action::SetTypeI32, 0, 0, first, 2);
       } else if (auto* iff = curr->dynCast<If>()) {
         Index first = nodes.size();
         if (iff->ifTrue->type == Type::i64) {
-          nodes.emplace_back(&iff->ifTrue);
+          nodes.emplace_back(&iff->ifTrue, demandedMask);
         }
         if (iff->ifFalse && iff->ifFalse->type == Type::i64) {
-          nodes.emplace_back(&iff->ifFalse);
+          nodes.emplace_back(&iff->ifFalse, demandedMask);
         }
         Index count = nodes.size() - first;
         if (count > 0) {
@@ -492,7 +622,7 @@ private:
           if (!block->name.is()) {
             if (block->list.back()->type == Type::i64) {
               Index first = nodes.size();
-              nodes.emplace_back(&block->list.back());
+              nodes.emplace_back(&block->list.back(), demandedMask);
               finish(Action::Block, 0, 0, first, 1);
             }
           } else {
@@ -500,13 +630,13 @@ private:
             if (!namedBlocks->invalidTargets.count(block->name)) {
               Index first = nodes.size();
               if (block->list.back()->type == Type::i64) {
-                nodes.emplace_back(&block->list.back());
+                nodes.emplace_back(&block->list.back(), demandedMask);
               }
               auto it = namedBlocks->breaks.find(block->name);
               if (it != namedBlocks->breaks.end()) {
                 for (auto* br : it->second) {
                   if (br->value->type == Type::i64) {
-                    nodes.emplace_back(&br->value);
+                    nodes.emplace_back(&br->value, demandedMask);
                   }
                 }
               }
@@ -520,23 +650,23 @@ private:
       } else if (auto* loop = curr->dynCast<Loop>()) {
         if (loop->body->type == Type::i64) {
           Index first = nodes.size();
-          nodes.emplace_back(&loop->body);
+          nodes.emplace_back(&loop->body, demandedMask);
           finish(Action::SetTypeI32, 0, 0, first, 1);
         }
       } else if (auto* tryTable = curr->dynCast<TryTable>()) {
         if (tryTable->body->type == Type::i64) {
           Index first = nodes.size();
-          nodes.emplace_back(&tryTable->body);
+          nodes.emplace_back(&tryTable->body, demandedMask);
           finish(Action::SetTypeI32, 0, 0, first, 1);
         }
       } else if (auto* try_ = curr->dynCast<Try>()) {
         Index first = nodes.size();
         if (try_->body->type == Type::i64) {
-          nodes.emplace_back(&try_->body);
+          nodes.emplace_back(&try_->body, demandedMask);
         }
         for (auto& catchBody : try_->catchBodies) {
           if (catchBody->type == Type::i64) {
-            nodes.emplace_back(&catchBody);
+            nodes.emplace_back(&catchBody, demandedMask);
           }
         }
         Index count = nodes.size() - first;
