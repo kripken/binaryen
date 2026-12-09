@@ -24,7 +24,10 @@
 // down onto remaining i64 leaves.
 //
 
+#include <limits>
+
 #include <ir/bits.h>
+#include <ir/effects.h>
 #include <pass.h>
 #include <support/small_vector.h>
 #include <wasm-builder.h>
@@ -68,6 +71,15 @@ private:
     }
   }
 
+  EffectAnalyzer effects(Expression* curr) {
+    return EffectAnalyzer(getPassOptions(), *getModule(), curr);
+  }
+
+  bool hasSignExtKeptBits(Expression* curr, Index keptBits) {
+    auto currKeptBits = bits.getSignExtKeptBits(curr);
+    return currKeptBits > 0 && currKeptBits <= keptBits;
+  }
+
   // Given an i32.wrap_i64 operation, see if we can eliminate it or push it
   // down past 64-bit operations so that as much math as possible runs in 32
   // bits, e.g.:
@@ -77,8 +89,9 @@ private:
   //  int32_t(y + int64_t(10))          => int32_t(y) + int32_t(10)
   //
   // We run a bottom-up cost-based DP over the expression tree so we convert
-  // subtrees whenever doing so does not increase the instruction count, and
-  // wrap remaining i64 leaves.
+  // subtrees whenever doing so does not increase the instruction count (or
+  // replaces an expensive 64-bit div/rem when not shrinking), and wrap
+  // remaining i64 leaves.
   Expression* optimizeWrappedResult(Unary* wrap) {
     assert(wrap->op == WrapInt64);
 
@@ -115,11 +128,35 @@ private:
       }
     }
 
+    auto fitsInSigned32 = [&](Expression* curr) -> bool {
+      if (auto* c = curr->dynCast<Const>()) {
+        int64_t val = c->value.geti64();
+        return int64_t(int32_t(val)) == val;
+      }
+      return bits.getMaxBits(curr) <= 31 || hasSignExtKeptBits(curr, 32);
+    };
+
+    auto cannotOverflowDivS32 = [&](Expression* left,
+                                    Expression* right) -> bool {
+      // i32.div_s traps on INT32_MIN / -1, whereas i64.div_s does not.
+      bool leftNotMin = bits.getMaxBits(left) <= 31 ||
+                        hasSignExtKeptBits(left, 31) ||
+                        (left->is<Const>() &&
+                         left->cast<Const>()->value.geti64() !=
+                           std::numeric_limits<int32_t>::min());
+      bool rightNotNegOne =
+        bits.getMaxBits(right) <= 31 ||
+        (right->is<Const>() && right->cast<Const>()->value.geti64() != -1);
+      return leftNotMin || rightNotNegOne;
+    };
+
     enum class Action : uint8_t {
       Wrap,
       Const,
       Skip,
+      Unary,
       Binary,
+      ShrS31,
     };
 
     struct Node {
@@ -127,6 +164,7 @@ private:
       Action action = Action::Wrap;
       union {
         int32_t constVal = 0;
+        UnaryOp unaryOp;
         BinaryOp binaryOp;
       };
       Index firstChild = 0;
@@ -176,16 +214,56 @@ private:
             finish(Action::Skip, -1, 1, 0, 0);
             break;
           }
+          case ExtendS32Int64: {
+            // Sign-extending from 32 bits does not affect the low 32 bits.
+            Index first = nodes.size();
+            nodes.emplace_back(&unary->value);
+            finish(Action::Skip, -1, 1, first, 1);
+            break;
+          }
+          case ExtendS8Int64: {
+            Index first = nodes.size();
+            nodes.emplace_back(&unary->value);
+            nodes[i].unaryOp = ExtendS8Int32;
+            finish(Action::Unary, 0, 1, first, 1);
+            break;
+          }
+          case ExtendS16Int64: {
+            Index first = nodes.size();
+            nodes.emplace_back(&unary->value);
+            nodes[i].unaryOp = ExtendS16Int32;
+            finish(Action::Unary, 0, 1, first, 1);
+            break;
+          }
+          case PopcntInt64: {
+            if (bits.getMaxBits(unary->value) <= 32) {
+              Index first = nodes.size();
+              nodes.emplace_back(&unary->value);
+              nodes[i].unaryOp = PopcntInt32;
+              finish(Action::Unary, 0, 1, first, 1);
+            }
+            break;
+          }
           default:
             break;
         }
       } else if (auto* binary = curr->dynCast<Binary>()) {
+        auto* rightC = binary->right->dynCast<Const>();
         auto convertBinary = [&](BinaryOp op) {
           Index first = nodes.size();
           nodes.emplace_back(&binary->left);
           nodes.emplace_back(&binary->right);
           nodes[i].binaryOp = op;
           finish(Action::Binary, 0, 1, first, 2);
+        };
+        auto skipToChild = [&](Expression** childp) {
+          Index first = nodes.size();
+          nodes.emplace_back(childp);
+          finish(Action::Skip, -2, 1, first, 1);
+        };
+        auto foldToConst = [&](int32_t val) {
+          nodes[i].constVal = val;
+          finish(Action::Const, -2, 1, 0, 0);
         };
 
         switch (binary->op) {
@@ -198,6 +276,118 @@ private:
           case MulInt64:
             convertBinary(MulInt32);
             break;
+          case AndInt64:
+            convertBinary(AndInt32);
+            break;
+          case OrInt64:
+            convertBinary(OrInt32);
+            break;
+          case XorInt64:
+            convertBinary(XorInt32);
+            break;
+          case ShlInt64: {
+            if (rightC) {
+              Index shift = rightC->value.geti64() & 63;
+              if (shift == 0) {
+                skipToChild(&binary->left);
+              } else if (shift >= 32 &&
+                         !effects(binary->left).hasSideEffects()) {
+                foldToConst(0);
+              } else if (shift < 32) {
+                convertBinary(ShlInt32);
+              }
+            } else if (bits.getMaxBits(binary->right) <= 5) {
+              convertBinary(ShlInt32);
+            }
+            break;
+          }
+          case ShrUInt64: {
+            if (rightC) {
+              Index shift = rightC->value.geti64() & 63;
+              if (shift == 0) {
+                skipToChild(&binary->left);
+              } else if (shift < 32 && bits.getMaxBits(binary->left) <= 32) {
+                convertBinary(ShrUInt32);
+              } else if (shift >= 32 && bits.getMaxBits(binary->left) <= 32 &&
+                         !effects(binary->left).hasSideEffects()) {
+                foldToConst(0);
+              }
+            } else if (bits.getMaxBits(binary->left) <= 32 &&
+                       bits.getMaxBits(binary->right) <= 5) {
+              convertBinary(ShrUInt32);
+            }
+            break;
+          }
+          case ShrSInt64: {
+            if (rightC) {
+              Index shift = rightC->value.geti64() & 63;
+              if (shift == 0) {
+                skipToChild(&binary->left);
+              } else if (shift < 32 && bits.getMaxBits(binary->left) <= 32) {
+                convertBinary(ShrUInt32);
+              } else if (shift < 32 && fitsInSigned32(binary->left)) {
+                convertBinary(ShrSInt32);
+              } else if (shift >= 32) {
+                if (bits.getMaxBits(binary->left) <= 32 &&
+                    !effects(binary->left).hasSideEffects()) {
+                  foldToConst(0);
+                } else if (fitsInSigned32(binary->left)) {
+                  Index first = nodes.size();
+                  nodes.emplace_back(&binary->left);
+                  finish(Action::ShrS31, 0, 1, first, 1);
+                }
+              }
+            } else if (bits.getMaxBits(binary->right) <= 5) {
+              if (bits.getMaxBits(binary->left) <= 32) {
+                convertBinary(ShrUInt32);
+              } else if (fitsInSigned32(binary->left)) {
+                convertBinary(ShrSInt32);
+              }
+            }
+            break;
+          }
+          case DivUInt64: {
+            if (bits.getMaxBits(binary->left) <= 32 &&
+                bits.getMaxBits(binary->right) <= 32) {
+              convertBinary(DivUInt32);
+            }
+            break;
+          }
+          case DivSInt64: {
+            if (bits.getMaxBits(binary->left) <= 32 &&
+                bits.getMaxBits(binary->right) <= 32) {
+              convertBinary(DivUInt32);
+            } else if (fitsInSigned32(binary->left) &&
+                       fitsInSigned32(binary->right) &&
+                       cannotOverflowDivS32(binary->left, binary->right)) {
+              convertBinary(DivSInt32);
+            }
+            break;
+          }
+          case RemUInt64: {
+            if (bits.getMaxBits(binary->left) <= 32 &&
+                bits.getMaxBits(binary->right) <= 32) {
+              convertBinary(RemUInt32);
+            }
+            break;
+          }
+          case RemSInt64: {
+            if (bits.getMaxBits(binary->left) <= 32 &&
+                bits.getMaxBits(binary->right) <= 32) {
+              convertBinary(RemUInt32);
+            } else if (fitsInSigned32(binary->left) &&
+                       fitsInSigned32(binary->right)) {
+              convertBinary(RemSInt32);
+            }
+            break;
+          }
+          case RotLInt64:
+          case RotRInt64: {
+            if (rightC && (rightC->value.geti64() & 63) == 0) {
+              skipToChild(&binary->left);
+            }
+            break;
+          }
           default:
             break;
         }
@@ -220,7 +410,13 @@ private:
         delta += child.bestDelta;
         converted += child.bestConverted;
       }
-      if (delta < 1 || (delta == 1 && converted > 0)) {
+      bool isExpensiveDivRem =
+        node.action == Action::Binary &&
+        (node.binaryOp == DivUInt32 || node.binaryOp == DivSInt32 ||
+         node.binaryOp == RemUInt32 || node.binaryOp == RemSInt32);
+      int maxDelta =
+        (isExpensiveDivRem && getPassOptions().shrinkLevel == 0) ? 2 : 1;
+      if (delta < 1 || (delta <= maxDelta && converted > 0)) {
         node.bestDelta = delta;
         node.bestConverted = converted;
       } else {
@@ -252,20 +448,45 @@ private:
           continue;
         }
         case Action::Const: {
-          auto* c = (*node.currp)->cast<Const>();
-          c->value = Literal(node.constVal);
-          c->type = Type::i32;
+          if (auto* c = (*node.currp)->dynCast<Const>()) {
+            c->value = Literal(node.constVal);
+            c->type = Type::i32;
+          } else {
+            *node.currp = builder.makeConst(Literal(node.constVal));
+          }
           break;
         }
         case Action::Skip: {
-          // ExtendSInt32 / ExtendUInt32: child is already i32.
-          *node.currp = (*node.currp)->cast<Unary>()->value;
+          if (node.numChildren == 0) {
+            // ExtendSInt32 / ExtendUInt32: child is already i32.
+            *node.currp = (*node.currp)->cast<Unary>()->value;
+          } else {
+            assert(node.numChildren == 1);
+            auto& child = nodes[node.firstChild];
+            *node.currp = *child.currp;
+            child.currp = node.currp;
+          }
+          break;
+        }
+        case Action::Unary: {
+          auto* unary = (*node.currp)->cast<Unary>();
+          unary->op = node.unaryOp;
+          unary->type = Type::i32;
           break;
         }
         case Action::Binary: {
           auto* binary = (*node.currp)->cast<Binary>();
           binary->op = node.binaryOp;
           binary->type = Type::i32;
+          break;
+        }
+        case Action::ShrS31: {
+          auto* binary = (*node.currp)->cast<Binary>();
+          binary->op = ShrSInt32;
+          binary->type = Type::i32;
+          auto* c = binary->right->cast<Const>();
+          c->value = Literal(int32_t(31));
+          c->type = Type::i32;
           break;
         }
       }
