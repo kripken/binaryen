@@ -17,20 +17,24 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <deque>
+#include <optional>
+#include <unordered_set>
 
 #include "ir/abstract.h"
 #include "ir/bits.h"
 #include "ir/boolean.h"
 #include "ir/literal-utils.h"
 #include "ir/load-utils.h"
+#include "ir/local-graph.h"
 #include "ir/match.h"
 #include "ir/properties.h"
 #include "pass.h"
 #include "support/bits.h"
 #include "support/index.h"
+#include "support/small_vector.h"
 #include "support/utilities.h"
 #include "wasm-builder.h"
-#include "wasm-traversal.h"
 #include "wasm-type.h"
 #include "wasm.h"
 
@@ -155,10 +159,35 @@ Expression* getZeroExtValue(Expression* curr) {
   return nullptr;
 }
 
-Index Provider::getMaxBits(Expression* curr) const {
+static Expression* unwrapFallthrough(Expression* curr,
+                                     const PassOptions& passOptions,
+                                     Module& wasm) {
+  while (!curr->is<LocalSet>()) {
+    auto* next = Properties::getImmediateFallthrough(curr, passOptions, wasm);
+    if (next == curr) {
+      break;
+    }
+    curr = next;
+  }
+  return curr;
+}
+
+static Index
+getMaxBitsImpl(Expression* curr,
+               const LocalInfoProvider& localInfoProvider,
+               const std::unordered_map<LocalSet*, LocalInfo::Info>* setInfos,
+               const PassOptions* passOptions = nullptr,
+               Module* wasm = nullptr) {
+  if (setInfos) {
+    curr = unwrapFallthrough(curr, *passOptions, *wasm);
+  }
   if (Properties::emitsBoolean(curr)) {
     return 1;
   }
+  auto getMaxBits = [&](Expression* child) {
+    return getMaxBitsImpl(
+      child, localInfoProvider, setInfos, passOptions, wasm);
+  };
   if (auto* c = curr->dynCast<Const>()) {
     switch (curr->type.getBasic()) {
       case Type::i32:
@@ -449,6 +478,12 @@ Index Provider::getMaxBits(Expression* curr) const {
       }
     }
   } else if (auto* set = curr->dynCast<LocalSet>()) {
+    if (setInfos) {
+      auto it = setInfos->find(set);
+      if (it != setInfos->end()) {
+        return it->second.maxBits;
+      }
+    }
     // a tee passes through the value
     return getMaxBits(set->value);
   } else if (auto* get = curr->dynCast<LocalGet>()) {
@@ -476,6 +511,10 @@ Index Provider::getMaxBits(Expression* curr) const {
     default:
       WASM_UNREACHABLE("invalid type");
   }
+}
+
+Index Provider::getMaxBits(Expression* curr) const {
+  return getMaxBitsImpl(curr, localInfoProvider, nullptr);
 }
 
 Index Provider::getSignExtKeptBits(Expression* curr) const {
@@ -530,95 +569,224 @@ Index getBitsForType(Type type) {
   return type.getByteSize() * 8;
 }
 
-// TODO: Replace single-pass per-local scanning with per-def fixpoint
-// propagation over LocalGraph:
-// 1. Tracking one merged Info per local lets coalesce-locals poison locals
-//    holding 32-bit math values to 64 bits when reused for 64-bit indices.
-// 2. Calling the free getMaxBits()/getSignExtKeptBits() helpers below (which
-//    use DummyLocalInfoProvider) drops known bits across local-to-local copies.
-struct LocalScanner : PostWalker<LocalScanner> {
-  std::vector<LocalInfo::Info>& infos;
-  const PassOptions& passOptions;
-
-  LocalScanner(std::vector<LocalInfo::Info>& infos,
-               const PassOptions& passOptions)
-    : infos(infos), passOptions(passOptions) {}
-
-  void doWalkFunction(Function* func) {
-    // prepare
-    infos.resize(func->getNumLocals());
-    for (Index i = 0; i < func->getNumLocals(); i++) {
-      auto& info = infos[i];
-      if (func->isParam(i)) {
-        info.maxBits = getBitsForType(func->getLocalType(i)); // worst-case
-        // We will never know anything.
-        info.signExtKeptBits = LocalInfo::Info::kUnknown;
-      } else {
-        info.maxBits = info.signExtKeptBits = 0; // we are open to learning
-      }
-    }
-    // walk
-    PostWalker<LocalScanner>::doWalkFunction(func);
-    // finalize
-    for (Index i = 0; i < func->getNumLocals(); i++) {
-      auto& info = infos[i];
-      if (info.signExtKeptBits == LocalInfo::Info::kUnknown) {
-        info.signExtKeptBits = 0;
-      }
-    }
+Index joinSignExt(Index a, Index b) {
+  if (a == 0) {
+    return b;
   }
-
-  void visitLocalSet(LocalSet* curr) {
-    auto* func = getFunction();
-    if (func->isParam(curr->index)) {
-      return;
-    }
-    auto type = func->getLocalType(curr->index);
-    if (type != Type::i32 && type != Type::i64) {
-      return;
-    }
-    // an integer var, worth processing
-    auto* value =
-      Properties::getFallthrough(curr->value, passOptions, *getModule());
-    auto& info = infos[curr->index];
-    info.maxBits = std::max(info.maxBits, getMaxBits(value));
-    info.maxBits = std::min(info.maxBits, getBitsForType(type));
-    auto keptBits = getSignExtKeptBits(value);
-    if (keptBits == 0) {
-      keptBits = LocalInfo::Info::kUnknown;
-    }
-    if (info.signExtKeptBits == 0) {
-      info.signExtKeptBits = keptBits; // first info we see
-    } else if (info.signExtKeptBits != keptBits) {
-      // contradictory information, give up
-      info.signExtKeptBits = LocalInfo::Info::kUnknown;
-    }
+  if (b == 0) {
+    return a;
   }
-};
+  if (a == b) {
+    return a;
+  }
+  return LocalInfo::Info::kUnknown;
+}
+
+bool isInt32Or64(Type type) { return type == Type::i32 || type == Type::i64; }
 
 } // anonymous namespace
 
 void LocalInfo::scan(Function* func,
                      Module& wasm,
-                     const PassOptions& passOptions) {
-  LocalScanner scanner(infos, passOptions);
-  scanner.setModule(&wasm);
-  scanner.walkFunction(func);
+                     const PassOptions& passOptions,
+                     const LocalGraph* graph) {
+  getInfos.clear();
+  bool hasIntLocal = false;
+  for (Index i = 0; i < func->getNumLocals(); i++) {
+    if (isInt32Or64(func->getLocalType(i))) {
+      hasIntLocal = true;
+      break;
+    }
+  }
+  if (!hasIntLocal) {
+    return;
+  }
+
+  std::optional<LocalGraph> ownedGraph;
+  if (!graph) {
+    ownedGraph.emplace(func, &wasm);
+    ownedGraph->computeSetInfluences();
+    graph = &*ownedGraph;
+  }
+
+  std::unordered_map<LocalSet*, Info> setInfos;
+  std::unordered_map<LocalSet*, Expression*> setValues;
+  std::unordered_map<LocalGet*, SmallVector<LocalSet*, 2>> getDeps;
+  std::unordered_map<LocalSet*, SmallVector<LocalSet*, 2>> teeDeps;
+  std::unordered_set<LocalSet*> inQueue;
+  std::deque<LocalSet*> worklist;
+
+  auto enqueue = [&](LocalSet* set) {
+    if (inQueue.insert(set).second) {
+      worklist.push_back(set);
+    }
+  };
+
+  auto collectDeps = [&](Expression* root, LocalSet* owner) {
+    SmallVector<Expression*, 8> stack;
+    stack.push_back(root);
+    while (!stack.empty()) {
+      auto* curr = unwrapFallthrough(stack.back(), passOptions, wasm);
+      stack.pop_back();
+      if (auto* binary = curr->dynCast<Binary>()) {
+        stack.push_back(binary->left);
+        stack.push_back(binary->right);
+      } else if (auto* unary = curr->dynCast<Unary>()) {
+        stack.push_back(unary->value);
+      } else if (auto* get = curr->dynCast<LocalGet>()) {
+        if (isInt32Or64(get->type)) {
+          getDeps[get].push_back(owner);
+        }
+      } else if (auto* tee = curr->dynCast<LocalSet>()) {
+        if (isInt32Or64(func->getLocalType(tee->index))) {
+          teeDeps[tee].push_back(owner);
+        }
+      }
+    }
+  };
+
+  for (auto& [curr, _] : graph->locations) {
+    if (auto* set = curr->dynCast<LocalSet>()) {
+      auto type = func->getLocalType(set->index);
+      if (!isInt32Or64(type)) {
+        continue;
+      }
+      setInfos[set] = {0, 0};
+      auto* value = unwrapFallthrough(set->value, passOptions, wasm);
+      setValues[set] = value;
+      if (isInt32Or64(value->type)) {
+        collectDeps(value, set);
+      }
+      enqueue(set);
+    } else if (auto* get = curr->dynCast<LocalGet>()) {
+      if (!isInt32Or64(get->type)) {
+        continue;
+      }
+      const auto& sets = graph->getSets(get);
+      bool hasNonNullSet = false;
+      bool hasParamEntry = false;
+      for (auto* set : sets) {
+        if (set) {
+          hasNonNullSet = true;
+        } else if (func->isParam(get->index)) {
+          hasParamEntry = true;
+        }
+      }
+      if (sets.empty() || hasParamEntry) {
+        getInfos[get] = {getBitsForType(get->type), Info::kUnknown};
+      } else if (!hasNonNullSet) {
+        // Always reads the zero-initialized default value of a non-param local.
+        getInfos[get] = {0, Info::kUnknown};
+      } else {
+        getInfos[get] = {0, 0};
+      }
+    }
+  }
+
+  Provider provider(this);
+  auto evalSignExt = [&](Expression* curr) -> Index {
+    bool sawExtendS32 = false;
+    while (auto* unary = curr->dynCast<Unary>()) {
+      if (unary->op == ExtendSInt32 && unary->value->type.isInteger()) {
+        sawExtendS32 = true;
+        curr = unwrapFallthrough(unary->value, passOptions, wasm);
+      } else {
+        break;
+      }
+    }
+    auto finish = [&](Index kept) -> Index {
+      if (sawExtendS32) {
+        if (kept == 0) {
+          return 0;
+        }
+        return kept == Info::kUnknown ? 32 : kept;
+      }
+      return kept;
+    };
+    if (auto* get = curr->dynCast<LocalGet>()) {
+      auto it = getInfos.find(get);
+      return finish(it != getInfos.end() ? it->second.signExtKeptBits
+                                         : Info::kUnknown);
+    }
+    if (auto* tee = curr->dynCast<LocalSet>()) {
+      auto it = setInfos.find(tee);
+      return finish(it != setInfos.end() ? it->second.signExtKeptBits
+                                         : Info::kUnknown);
+    }
+    auto kept = provider.getSignExtKeptBits(curr);
+    return finish(kept > 0 ? kept : Info::kUnknown);
+  };
+
+  while (!worklist.empty()) {
+    auto* set = worklist.front();
+    worklist.pop_front();
+    inQueue.erase(set);
+
+    auto bitWidth = getBitsForType(func->getLocalType(set->index));
+    auto* value = setValues[set];
+    Info next;
+    if (!isInt32Or64(value->type)) {
+      next = {bitWidth, Info::kUnknown};
+    } else {
+      next.maxBits = std::min(
+        bitWidth, getMaxBitsImpl(value, *this, &setInfos, &passOptions, &wasm));
+      next.signExtKeptBits = evalSignExt(value);
+    }
+
+    auto& prev = setInfos[set];
+    Info merged{std::max(prev.maxBits, next.maxBits),
+                joinSignExt(prev.signExtKeptBits, next.signExtKeptBits)};
+    if (merged.maxBits == prev.maxBits &&
+        merged.signExtKeptBits == prev.signExtKeptBits) {
+      continue;
+    }
+    prev = merged;
+
+    if (auto it = teeDeps.find(set); it != teeDeps.end()) {
+      for (auto* dep : it->second) {
+        enqueue(dep);
+      }
+    }
+    for (auto* get : graph->getSetInfluences(set)) {
+      auto git = getInfos.find(get);
+      if (git == getInfos.end()) {
+        continue;
+      }
+      auto& gInfo = git->second;
+      Info gMerged{std::max(gInfo.maxBits, prev.maxBits),
+                   joinSignExt(gInfo.signExtKeptBits, prev.signExtKeptBits)};
+      if (gMerged.maxBits != gInfo.maxBits ||
+          gMerged.signExtKeptBits != gInfo.signExtKeptBits) {
+        gInfo = gMerged;
+        if (auto dit = getDeps.find(get); dit != getDeps.end()) {
+          for (auto* dep : dit->second) {
+            enqueue(dep);
+          }
+        }
+      }
+    }
+  }
+
+  for (auto& [_, info] : getInfos) {
+    if (info.signExtKeptBits == Info::kUnknown) {
+      info.signExtKeptBits = 0;
+    }
+  }
 }
 
 Index LocalInfo::getMaxBitsForLocal(LocalGet* get) const {
-  // Check what we know about the local (we may know nothing, if this local was
-  // added after the pass scanned for locals; in that case, full optimization
-  // may require another cycle).
-  if (get->index < infos.size()) {
-    return infos[get->index].maxBits;
+  // Return the worst-case width if this local.get was created after scanning.
+  auto it = getInfos.find(get);
+  if (it != getInfos.end()) {
+    return it->second.maxBits;
   }
   return getBitsForType(get->type);
 }
 
 Index LocalInfo::getSignExtKeptBitsForLocal(LocalGet* get) const {
-  if (get->index < infos.size()) {
-    return infos[get->index].signExtKeptBits;
+  auto it = getInfos.find(get);
+  if (it != getInfos.end()) {
+    return it->second.signExtKeptBits;
   }
   return 0;
 }

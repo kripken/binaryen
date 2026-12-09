@@ -217,13 +217,15 @@
   ;; CHECK-NEXT:     (if (result i32)
   ;; CHECK-NEXT:      (i32.or
   ;; CHECK-NEXT:       (i32.eqz
-  ;; CHECK-NEXT:        (i32.rem_s
+  ;; CHECK-NEXT:        (i32.rem_u
   ;; CHECK-NEXT:         (i32.add
-  ;; CHECK-NEXT:          (i32.mul
-  ;; CHECK-NEXT:           (local.get $0)
-  ;; CHECK-NEXT:           (local.tee $7
-  ;; CHECK-NEXT:            (local.get $0)
+  ;; CHECK-NEXT:          (block (result i32)
+  ;; CHECK-NEXT:           (drop
+  ;; CHECK-NEXT:            (local.tee $7
+  ;; CHECK-NEXT:             (local.get $0)
+  ;; CHECK-NEXT:            )
   ;; CHECK-NEXT:           )
+  ;; CHECK-NEXT:           (i32.const 0)
   ;; CHECK-NEXT:          )
   ;; CHECK-NEXT:          (i32.const 17)
   ;; CHECK-NEXT:         )
@@ -233,10 +235,7 @@
   ;; CHECK-NEXT:       (i32.eqz
   ;; CHECK-NEXT:        (i32.rem_u
   ;; CHECK-NEXT:         (i32.add
-  ;; CHECK-NEXT:          (i32.mul
-  ;; CHECK-NEXT:           (local.get $0)
-  ;; CHECK-NEXT:           (local.get $0)
-  ;; CHECK-NEXT:          )
+  ;; CHECK-NEXT:          (i32.const 0)
   ;; CHECK-NEXT:          (unreachable)
   ;; CHECK-NEXT:         )
   ;; CHECK-NEXT:         (i32.const 3)

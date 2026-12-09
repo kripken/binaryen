@@ -384,7 +384,7 @@
   ;; CHECK-NEXT:      (loop $l
   ;; CHECK-NEXT:       (br_if $l
   ;; CHECK-NEXT:        (local.tee $1
-  ;; CHECK-NEXT:         (i32.div_s
+  ;; CHECK-NEXT:         (i32.div_u
   ;; CHECK-NEXT:          (i32.add
   ;; CHECK-NEXT:           (local.get $1)
   ;; CHECK-NEXT:           (i32.const 1)

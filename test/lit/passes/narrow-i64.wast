@@ -3782,4 +3782,208 @@
     )
     (call $use64 (local.get $t))
   )
+
+  ;; Per-def LocalInfo avoids poisoning across disjoint live ranges and
+  ;; propagates known bit widths across local copies and param overwrites.
+  ;; CHECK:      (func $local-bits-per-def (type $0) (param $x i64)
+  ;; CHECK-NEXT:  (local $a i64)
+  ;; CHECK-NEXT:  (local $b i64)
+  ;; CHECK-NEXT:  (local.set $a
+  ;; CHECK-NEXT:   (i64.add
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i64.const 1)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (call $use64
+  ;; CHECK-NEXT:   (local.get $a)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (local.set $a
+  ;; CHECK-NEXT:   (i64.and
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i64.const 4294967295)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (call $use64
+  ;; CHECK-NEXT:   (local.get $a)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i32.shr_u
+  ;; CHECK-NEXT:    (i32.wrap_i64
+  ;; CHECK-NEXT:     (local.get $a)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i32.const 8)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (local.set $b
+  ;; CHECK-NEXT:   (local.get $a)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (call $use64
+  ;; CHECK-NEXT:   (local.get $b)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i32.shr_u
+  ;; CHECK-NEXT:    (i32.wrap_i64
+  ;; CHECK-NEXT:     (local.get $b)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i32.const 8)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (local.set $x
+  ;; CHECK-NEXT:   (i64.and
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i64.const 4294967295)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (call $use64
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i32.shr_u
+  ;; CHECK-NEXT:    (i32.wrap_i64
+  ;; CHECK-NEXT:     (local.get $x)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i32.const 8)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  ;; SHRINK:      (func $local-bits-per-def (type $0) (param $x i64)
+  ;; SHRINK-NEXT:  (local $a i64)
+  ;; SHRINK-NEXT:  (local $b i64)
+  ;; SHRINK-NEXT:  (local.set $a
+  ;; SHRINK-NEXT:   (i64.add
+  ;; SHRINK-NEXT:    (local.get $x)
+  ;; SHRINK-NEXT:    (i64.const 1)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (call $use64
+  ;; SHRINK-NEXT:   (local.get $a)
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (local.set $a
+  ;; SHRINK-NEXT:   (i64.and
+  ;; SHRINK-NEXT:    (local.get $x)
+  ;; SHRINK-NEXT:    (i64.const 4294967295)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (call $use64
+  ;; SHRINK-NEXT:   (local.get $a)
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i32.shr_u
+  ;; SHRINK-NEXT:    (i32.wrap_i64
+  ;; SHRINK-NEXT:     (local.get $a)
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:    (i32.const 8)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (local.set $b
+  ;; SHRINK-NEXT:   (local.get $a)
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (call $use64
+  ;; SHRINK-NEXT:   (local.get $b)
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i32.shr_u
+  ;; SHRINK-NEXT:    (i32.wrap_i64
+  ;; SHRINK-NEXT:     (local.get $b)
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:    (i32.const 8)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (local.set $x
+  ;; SHRINK-NEXT:   (i64.and
+  ;; SHRINK-NEXT:    (local.get $x)
+  ;; SHRINK-NEXT:    (i64.const 4294967295)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (call $use64
+  ;; SHRINK-NEXT:   (local.get $x)
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT:  (drop
+  ;; SHRINK-NEXT:   (i32.shr_u
+  ;; SHRINK-NEXT:    (i32.wrap_i64
+  ;; SHRINK-NEXT:     (local.get $x)
+  ;; SHRINK-NEXT:    )
+  ;; SHRINK-NEXT:    (i32.const 8)
+  ;; SHRINK-NEXT:   )
+  ;; SHRINK-NEXT:  )
+  ;; SHRINK-NEXT: )
+  ;; TNH:      (func $local-bits-per-def (type $0) (param $x i64)
+  ;; TNH-NEXT:  (local $a i64)
+  ;; TNH-NEXT:  (local $b i64)
+  ;; TNH-NEXT:  (local.set $a
+  ;; TNH-NEXT:   (i64.add
+  ;; TNH-NEXT:    (local.get $x)
+  ;; TNH-NEXT:    (i64.const 1)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (call $use64
+  ;; TNH-NEXT:   (local.get $a)
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (local.set $a
+  ;; TNH-NEXT:   (i64.and
+  ;; TNH-NEXT:    (local.get $x)
+  ;; TNH-NEXT:    (i64.const 4294967295)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (call $use64
+  ;; TNH-NEXT:   (local.get $a)
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i32.shr_u
+  ;; TNH-NEXT:    (i32.wrap_i64
+  ;; TNH-NEXT:     (local.get $a)
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:    (i32.const 8)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (local.set $b
+  ;; TNH-NEXT:   (local.get $a)
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (call $use64
+  ;; TNH-NEXT:   (local.get $b)
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i32.shr_u
+  ;; TNH-NEXT:    (i32.wrap_i64
+  ;; TNH-NEXT:     (local.get $b)
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:    (i32.const 8)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (local.set $x
+  ;; TNH-NEXT:   (i64.and
+  ;; TNH-NEXT:    (local.get $x)
+  ;; TNH-NEXT:    (i64.const 4294967295)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (call $use64
+  ;; TNH-NEXT:   (local.get $x)
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT:  (drop
+  ;; TNH-NEXT:   (i32.shr_u
+  ;; TNH-NEXT:    (i32.wrap_i64
+  ;; TNH-NEXT:     (local.get $x)
+  ;; TNH-NEXT:    )
+  ;; TNH-NEXT:    (i32.const 8)
+  ;; TNH-NEXT:   )
+  ;; TNH-NEXT:  )
+  ;; TNH-NEXT: )
+  (func $local-bits-per-def (param $x i64)
+    (local $a i64)
+    (local $b i64)
+    ;; Full 64-bit use of $a does not poison the later 32-bit masked write.
+    (local.set $a (i64.add (local.get $x) (i64.const 1)))
+    (call $use64 (local.get $a))
+    (local.set $a (i64.and (local.get $x) (i64.const 0xffffffff)))
+    (call $use64 (local.get $a))
+    (drop (i32.wrap_i64 (i64.shr_u (local.get $a) (i64.const 8))))
+    ;; Known 32-bit width propagates across local-to-local copies.
+    (local.set $b (local.get $a))
+    (call $use64 (local.get $b))
+    (drop (i32.wrap_i64 (i64.shr_u (local.get $b) (i64.const 8))))
+    ;; Overwriting a param clears the incoming 64-bit assumption.
+    (local.set $x (i64.and (local.get $x) (i64.const 0xffffffff)))
+    (call $use64 (local.get $x))
+    (drop (i32.wrap_i64 (i64.shr_u (local.get $x) (i64.const 8))))
+  )
 )

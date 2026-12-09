@@ -4509,9 +4509,7 @@
  ;; CHECK-NEXT:           (block $switch-case0
  ;; CHECK-NEXT:            (block $switch-case
  ;; CHECK-NEXT:             (br_table $switch-case0 $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-default $switch-case $switch-default
- ;; CHECK-NEXT:              (i32.extend8_s
- ;; CHECK-NEXT:               (local.get $7)
- ;; CHECK-NEXT:              )
+ ;; CHECK-NEXT:              (local.get $7)
  ;; CHECK-NEXT:             )
  ;; CHECK-NEXT:            )
  ;; CHECK-NEXT:            (local.set $6
@@ -4684,11 +4682,7 @@
  ;; CHECK-NEXT:       (if (result i32)
  ;; CHECK-NEXT:        (i32.eq
  ;; CHECK-NEXT:         (i32.and
- ;; CHECK-NEXT:          (local.tee $9
- ;; CHECK-NEXT:           (i32.extend8_s
- ;; CHECK-NEXT:            (local.get $6)
- ;; CHECK-NEXT:           )
- ;; CHECK-NEXT:          )
+ ;; CHECK-NEXT:          (local.get $6)
  ;; CHECK-NEXT:          (i32.const -32)
  ;; CHECK-NEXT:         )
  ;; CHECK-NEXT:         (i32.const 32)
@@ -4697,9 +4691,6 @@
  ;; CHECK-NEXT:         (block $label$break$L25 (result i32)
  ;; CHECK-NEXT:          (local.set $1
  ;; CHECK-NEXT:           (local.get $6)
- ;; CHECK-NEXT:          )
- ;; CHECK-NEXT:          (local.set $6
- ;; CHECK-NEXT:           (local.get $9)
  ;; CHECK-NEXT:          )
  ;; CHECK-NEXT:          (local.set $9
  ;; CHECK-NEXT:           (i32.const 0)
@@ -4732,9 +4723,7 @@
  ;; CHECK-NEXT:             (i32.shl
  ;; CHECK-NEXT:              (i32.const 1)
  ;; CHECK-NEXT:              (i32.sub
- ;; CHECK-NEXT:               (i32.extend8_s
- ;; CHECK-NEXT:                (local.get $1)
- ;; CHECK-NEXT:               )
+ ;; CHECK-NEXT:               (local.get $1)
  ;; CHECK-NEXT:               (i32.const 32)
  ;; CHECK-NEXT:              )
  ;; CHECK-NEXT:             )
@@ -4940,9 +4929,7 @@
  ;; CHECK-NEXT:          (i32.lt_u
  ;; CHECK-NEXT:           (local.tee $6
  ;; CHECK-NEXT:            (i32.sub
- ;; CHECK-NEXT:             (i32.extend8_s
- ;; CHECK-NEXT:              (local.get $6)
- ;; CHECK-NEXT:             )
+ ;; CHECK-NEXT:             (local.get $6)
  ;; CHECK-NEXT:             (i32.const 48)
  ;; CHECK-NEXT:            )
  ;; CHECK-NEXT:           )

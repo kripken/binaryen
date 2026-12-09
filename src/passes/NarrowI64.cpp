@@ -72,7 +72,7 @@ struct NarrowI64 : public WalkerPass<ExpressionStackWalker<NarrowI64>> {
   void doWalkFunction(Function* func) {
     simplifyDemandedBits(&func->body);
     scannedLocals = false;
-    localInfo.infos.clear();
+    localInfo.clear();
     Super::doWalkFunction(func);
   }
 

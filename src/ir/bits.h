@@ -20,6 +20,8 @@
 #include <cassert>
 #include <cstdint>
 
+#include <unordered_map>
+
 #include "support/bits.h"
 #include "support/index.h"
 #include "support/utilities.h"
@@ -27,6 +29,7 @@
 #include "wasm.h"
 
 namespace wasm {
+struct LocalGraph;
 struct PassOptions;
 }
 
@@ -163,8 +166,8 @@ struct DummyLocalInfoProvider : LocalInfoProvider {
   Index getSignExtKeptBitsForLocal(LocalGet* get) const override { return 0; }
 };
 
-// Scans a function's locals to compute known bit properties (maxBits and
-// signExtKeptBits) for use with Bits::Provider.
+// Computes per-get known bit properties (maxBits and signExtKeptBits) using a
+// fixpoint over LocalGraph for use with Bits::Provider.
 struct LocalInfo : public LocalInfoProvider {
   struct Info {
     static const Index kUnknown = Index(-1);
@@ -173,9 +176,15 @@ struct LocalInfo : public LocalInfoProvider {
     Index signExtKeptBits = 0;
   };
 
-  std::vector<Info> infos;
+  std::unordered_map<LocalGet*, Info> getInfos;
 
-  void scan(Function* func, Module& wasm, const PassOptions& passOptions);
+  void clear() { getInfos.clear(); }
+
+  // If |graph| is provided, it must already have set influences computed.
+  void scan(Function* func,
+            Module& wasm,
+            const PassOptions& passOptions,
+            const LocalGraph* graph = nullptr);
 
   Index getMaxBitsForLocal(LocalGet* get) const override;
   Index getSignExtKeptBitsForLocal(LocalGet* get) const override;
