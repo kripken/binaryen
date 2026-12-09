@@ -110,6 +110,7 @@ Pass* createMultiMemoryLoweringPass();
 Pass* createMultiMemoryLoweringWithBoundsChecksPass();
 Pass* createNameListPass();
 Pass* createNameTypesPass();
+Pass* createNarrowI64Pass();
 Pass* createNoInlinePass();
 Pass* createNoFullInlinePass();
 Pass* createNoPartialInlinePass();

@@ -24,10 +24,13 @@
 #include "ir/literal-utils.h"
 #include "ir/load-utils.h"
 #include "ir/match.h"
+#include "ir/properties.h"
+#include "pass.h"
 #include "support/bits.h"
 #include "support/index.h"
 #include "support/utilities.h"
 #include "wasm-builder.h"
+#include "wasm-traversal.h"
 #include "wasm-type.h"
 #include "wasm.h"
 
@@ -512,6 +515,102 @@ Index Provider::getSignExtKeptBits(Expression* curr) const {
   }
   if (auto* get = curr->dynCast<LocalGet>()) {
     return localInfoProvider.getSignExtKeptBitsForLocal(get);
+  }
+  return 0;
+}
+
+namespace {
+
+Index getBitsForType(Type type) {
+  if (!type.isNumber()) {
+    return -1;
+  }
+  return type.getByteSize() * 8;
+}
+
+struct LocalScanner : PostWalker<LocalScanner> {
+  std::vector<LocalInfo::Info>& infos;
+  const PassOptions& passOptions;
+
+  LocalScanner(std::vector<LocalInfo::Info>& infos,
+               const PassOptions& passOptions)
+    : infos(infos), passOptions(passOptions) {}
+
+  void doWalkFunction(Function* func) {
+    // prepare
+    infos.resize(func->getNumLocals());
+    for (Index i = 0; i < func->getNumLocals(); i++) {
+      auto& info = infos[i];
+      if (func->isParam(i)) {
+        info.maxBits = getBitsForType(func->getLocalType(i)); // worst-case
+        // We will never know anything.
+        info.signExtKeptBits = LocalInfo::Info::kUnknown;
+      } else {
+        info.maxBits = info.signExtKeptBits = 0; // we are open to learning
+      }
+    }
+    // walk
+    PostWalker<LocalScanner>::doWalkFunction(func);
+    // finalize
+    for (Index i = 0; i < func->getNumLocals(); i++) {
+      auto& info = infos[i];
+      if (info.signExtKeptBits == LocalInfo::Info::kUnknown) {
+        info.signExtKeptBits = 0;
+      }
+    }
+  }
+
+  void visitLocalSet(LocalSet* curr) {
+    auto* func = getFunction();
+    if (func->isParam(curr->index)) {
+      return;
+    }
+    auto type = func->getLocalType(curr->index);
+    if (type != Type::i32 && type != Type::i64) {
+      return;
+    }
+    // an integer var, worth processing
+    auto* value =
+      Properties::getFallthrough(curr->value, passOptions, *getModule());
+    auto& info = infos[curr->index];
+    info.maxBits = std::max(info.maxBits, getMaxBits(value));
+    info.maxBits = std::min(info.maxBits, getBitsForType(type));
+    auto keptBits = getSignExtKeptBits(value);
+    if (keptBits == 0) {
+      keptBits = LocalInfo::Info::kUnknown;
+    }
+    if (info.signExtKeptBits == 0) {
+      info.signExtKeptBits = keptBits; // first info we see
+    } else if (info.signExtKeptBits != keptBits) {
+      // contradictory information, give up
+      info.signExtKeptBits = LocalInfo::Info::kUnknown;
+    }
+  }
+};
+
+} // anonymous namespace
+
+void LocalInfo::scan(Function* func,
+                     Module& wasm,
+                     const PassOptions& passOptions) {
+  LocalScanner scanner(infos, passOptions);
+  scanner.setModule(&wasm);
+  scanner.walkFunction(func);
+}
+
+Index LocalInfo::getMaxBitsForLocal(LocalGet* get) const {
+  // Check what we know about the local (we may know nothing, if this local was
+  // added after the pass scanned for locals; in that case, full optimization
+  // may require another cycle).
+  if (get->index < infos.size()) {
+    return infos[get->index].maxBits;
+  }
+  return getBitsForType(get->type);
+}
+
+Index LocalInfo::getSignExtKeptBitsForLocal(LocalGet* get) const {
+  if (get->index < infos.size()) {
+    return infos[get->index].signExtKeptBits;
   }
   return 0;
 }

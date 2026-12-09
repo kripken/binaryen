@@ -351,6 +351,8 @@ void PassRegistry::registerPasses() {
     createMultiMemoryLoweringWithBoundsChecksPass);
   registerPass("nm", "name list", createNameListPass);
   registerPass("name-types", "(re)name all heap types", createNameTypesPass);
+  registerPass(
+    "narrow-i64", "narrow i64 operations to i32", createNarrowI64Pass);
   registerPass("no-inline", "mark functions as no-inline", createNoInlinePass);
   registerPass("no-full-inline",
                "mark functions as no-inline (for full inlining only)",
@@ -692,6 +694,7 @@ void PassRunner::addDefaultFunctionOptimizationPasses() {
   addIfNoDWARFIssues("remove-unused-names");
   addIfNoDWARFIssues("remove-unused-brs");
   addIfNoDWARFIssues("remove-unused-names");
+  addIfNoDWARFIssues("narrow-i64");
   addIfNoDWARFIssues("optimize-instructions");
   if (wasm->features.hasGC()) {
     addIfNoDWARFIssues("heap-store-optimization");
@@ -771,6 +774,7 @@ void PassRunner::addDefaultFunctionOptimizationPasses() {
   } else {
     addIfNoDWARFIssues("precompute");
   }
+  addIfNoDWARFIssues("narrow-i64");
   addIfNoDWARFIssues("optimize-instructions");
   if (wasm->features.hasGC()) {
     addIfNoDWARFIssues("heap-store-optimization");

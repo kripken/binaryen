@@ -330,6 +330,8 @@
 ;; CHECK-EMPTY:
 ;; CHECK-NEXT:   --name-types                                  (re)name all heap types
 ;; CHECK-EMPTY:
+;; CHECK-NEXT:   --narrow-i64                                  narrow i64 operations to i32
+;; CHECK-EMPTY:
 ;; CHECK-NEXT:   --nm                                          name list
 ;; CHECK-EMPTY:
 ;; CHECK-NEXT:   --no-full-inline                              mark functions as no-inline (for

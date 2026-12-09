@@ -26,6 +26,10 @@
 #include "wasm-type.h"
 #include "wasm.h"
 
+namespace wasm {
+struct PassOptions;
+}
+
 namespace wasm::Bits {
 
 // Get a mask to keep only the low # of bits.
@@ -157,6 +161,24 @@ struct DummyLocalInfoProvider : LocalInfoProvider {
   }
 
   Index getSignExtKeptBitsForLocal(LocalGet* get) const override { return 0; }
+};
+
+// Scans a function's locals to compute known bit properties (maxBits and
+// signExtKeptBits) for use with Bits::Provider.
+struct LocalInfo : public LocalInfoProvider {
+  struct Info {
+    static const Index kUnknown = Index(-1);
+
+    Index maxBits = -1;
+    Index signExtKeptBits = 0;
+  };
+
+  std::vector<Info> infos;
+
+  void scan(Function* func, Module& wasm, const PassOptions& passOptions);
+
+  Index getMaxBitsForLocal(LocalGet* get) const override;
+  Index getSignExtKeptBitsForLocal(LocalGet* get) const override;
 };
 
 class Provider {

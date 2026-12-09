@@ -83,6 +83,7 @@ set(passes_SOURCES
   MultiMemoryLowering.cpp
   NameList.cpp
   NameTypes.cpp
+  NarrowI64.cpp
   NoInline.cpp
   LLVMNontrappingFPToIntLowering.cpp
   OnceReduction.cpp

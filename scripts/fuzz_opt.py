@@ -2781,6 +2781,7 @@ opt_choices = [
     ('--monomorphize-always',),
     ('--minimize-rec-groups',),
     ("--multi-heap2local",),
+    ("--narrow-i64",),
     ('--no-stack-ir',),
     ('--once-reduction',),
     ("--optimize-casts",),

@@ -78,74 +78,6 @@ static bool isSignedOp(BinaryOp op) {
   }
 }
 
-// Useful information about locals
-struct LocalInfo {
-  static const Index kUnknown = Index(-1);
-
-  Index maxBits = -1;
-  Index signExtKeptBits = 0;
-};
-
-struct LocalScanner : PostWalker<LocalScanner> {
-  std::vector<LocalInfo>& localInfo;
-  const PassOptions& passOptions;
-
-  LocalScanner(std::vector<LocalInfo>& localInfo,
-               const PassOptions& passOptions)
-    : localInfo(localInfo), passOptions(passOptions) {}
-
-  void doWalkFunction(Function* func) {
-    // prepare
-    localInfo.resize(func->getNumLocals());
-    for (Index i = 0; i < func->getNumLocals(); i++) {
-      auto& info = localInfo[i];
-      if (func->isParam(i)) {
-        info.maxBits = getBitsForType(func->getLocalType(i)); // worst-case
-        // We will never know anything.
-        info.signExtKeptBits = LocalInfo::kUnknown;
-      } else {
-        info.maxBits = info.signExtKeptBits = 0; // we are open to learning
-      }
-    }
-    // walk
-    PostWalker<LocalScanner>::doWalkFunction(func);
-    // finalize
-    for (Index i = 0; i < func->getNumLocals(); i++) {
-      auto& info = localInfo[i];
-      if (info.signExtKeptBits == LocalInfo::kUnknown) {
-        info.signExtKeptBits = 0;
-      }
-    }
-  }
-
-  void visitLocalSet(LocalSet* curr) {
-    auto* func = getFunction();
-    if (func->isParam(curr->index)) {
-      return;
-    }
-    auto type = getFunction()->getLocalType(curr->index);
-    if (type != Type::i32 && type != Type::i64) {
-      return;
-    }
-    // an integer var, worth processing
-    auto* value =
-      Properties::getFallthrough(curr->value, passOptions, *getModule());
-    auto& info = localInfo[curr->index];
-    info.maxBits = std::max(info.maxBits, Bits::getMaxBits(value));
-    info.maxBits = std::min(info.maxBits, getBitsForType(type));
-    auto keptBits = Bits::getSignExtKeptBits(value);
-    if (keptBits == 0) {
-      keptBits = LocalInfo::kUnknown;
-    }
-    if (info.signExtKeptBits == 0) {
-      info.signExtKeptBits = keptBits; // first info we see
-    } else if (info.signExtKeptBits != keptBits) {
-      // contradictory information, give up
-      info.signExtKeptBits = LocalInfo::kUnknown;
-    }
-  }
-};
-
 namespace {
 // perform some final optimizations
 struct FinalOptimizer : public PostWalker<FinalOptimizer> {
@@ -212,8 +144,7 @@ template<class Opt> struct Match::Internal::MatchSelf<PureMatcherKind<Opt>> {
 
 // Main pass class
 struct OptimizeInstructions
-  : public WalkerPass<PostWalker<OptimizeInstructions>>,
-    public Bits::LocalInfoProvider {
+  : public WalkerPass<PostWalker<OptimizeInstructions>> {
   bool isFunctionParallel() override { return true; }
 
   std::unique_ptr<Pass> create() override {
@@ -243,11 +174,7 @@ struct OptimizeInstructions
       hasArgument("optimize-instructions-never-fold-or-reorder");
 
     // First, scan locals.
-    {
-      LocalScanner scanner(localInfo, getPassOptions());
-      scanner.setModule(getModule());
-      scanner.walkFunction(func);
-    }
+    localInfo.scan(func, *getModule(), getPassOptions());
 
     // Main walk.
     Super::doWalkFunction(func);
@@ -3085,27 +3012,10 @@ struct OptimizeInstructions
     }
   }
 
-  Index getMaxBitsForLocal(LocalGet* get) const override {
-    // check what we know about the local (we may know nothing, if this local
-    // was added after the pass scanned for locals; in that case, full
-    // optimization may require another cycle)
-    if (get->index < localInfo.size()) {
-      return localInfo[get->index].maxBits;
-    }
-    return getBitsForType(get->type);
-  }
-
-  Index getSignExtKeptBitsForLocal(LocalGet* get) const override {
-    if (get->index < localInfo.size()) {
-      return localInfo[get->index].signExtKeptBits;
-    }
-    return 0;
-  }
-
 private:
   // Information about our locals
-  std::vector<LocalInfo> localInfo;
-  Bits::Provider bits{this};
+  Bits::LocalInfo localInfo;
+  Bits::Provider bits{&localInfo};
 
   // Checks if the first is a local.tee and the second a local.get of that same
   // index. This is useful in the methods right below us, as it is a common
@@ -4003,8 +3913,7 @@ private:
               break;
             }
             default: {
-              // TODO: handle more cases here and below,
-              //       https://github.com/WebAssembly/binaryen/issues/5004
+              // More general cases are handled by the NarrowI64 pass.
               canOptimize = false;
               return;
             }
