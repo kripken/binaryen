@@ -449,6 +449,9 @@
 ;; CHECK-NEXT:   --propagate-globals-globally                  propagate global values to other
 ;; CHECK-NEXT:                                                 globals (useful for tests)
 ;; CHECK-EMPTY:
+;; CHECK-NEXT:   --ref-test-to-br-on-cast                      fold ref.test and ref.cast into 
+;; CHECK-NEXT:                                                 br_on_cast_fail
+;; CHECK-EMPTY:
 ;; CHECK-NEXT:   --relax-nullability                           make private function params, 
 ;; CHECK-NEXT:                                                 locals, struct fields, tags, and
 ;; CHECK-NEXT:                                                 globals nullable, inserting 

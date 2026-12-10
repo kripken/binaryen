@@ -431,6 +431,9 @@ void PassRegistry::registerPasses() {
   registerPass("remove-non-js-ops",
                "removes operations incompatible with js",
                createRemoveNonJSOpsPass);
+  registerPass("ref-test-to-br-on-cast",
+               "fold ref.test and ref.cast into br_on_cast_fail",
+               createRefTestToBrOnCastPass);
   registerPass("relax-nullability",
                "make private function params, locals, struct fields, tags, and "
                "globals nullable, inserting ref.as_non_null where demanded",

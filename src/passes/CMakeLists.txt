@@ -114,6 +114,7 @@ set(passes_SOURCES
   TraceCalls.cpp
   RandomizeBranchHints.cpp
   RedundantSetElimination.cpp
+  RefTestToBrOnCast.cpp
   RemoveEmptyFunctionExports.cpp
   RemoveExports.cpp
   RemoveImports.cpp

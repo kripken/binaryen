@@ -2795,6 +2795,7 @@ opt_choices = [
     ("--precompute-propagate",),
     ("--print",),
     ("--print-boundary",),
+    ("--ref-test-to-br-on-cast",),
     ("--relax-nullability",),
     ("--remove-unused-brs",),
     ("--remove-unused-nonfunction-module-elements",),
