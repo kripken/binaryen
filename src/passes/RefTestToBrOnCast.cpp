@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// TODO: this increases code size slightly (even modulo -O3 after), so it may
+// not be worth it, given that VMs optimize a ref.test+branch+ref.cast
+
 //
 // Folds `ref.test` in an `if` condition together with redundant `ref.cast`s of
 // the same local inside the `if`'s `then` arm by rewriting the `if` to use
