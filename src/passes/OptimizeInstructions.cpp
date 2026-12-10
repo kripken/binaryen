@@ -1284,6 +1284,21 @@ struct OptimizeInstructions
           return replaceCurrent(ret);
         }
       }
+      if (curr->type == Type::i32) {
+        using namespace Match;
+        bool constVal;
+        if (matches(curr->ifFalse, bval(&constVal))) {
+          if (auto* ret = combineSignedZeroRange(
+                curr->condition, curr->ifTrue, !constVal, constVal)) {
+            return replaceCurrent(ret);
+          }
+        } else if (matches(curr->ifTrue, bval(&constVal))) {
+          if (auto* ret = combineSignedZeroRange(
+                curr->condition, curr->ifFalse, !constVal, !constVal)) {
+            return replaceCurrent(ret);
+          }
+        }
+      }
       optimizeTernary(curr);
     }
   }
@@ -4198,7 +4213,109 @@ private:
         return bx;
       }
     }
+    if (auto* ret =
+          combineSignedZeroRange(curr->left, curr->right, /*isAnd=*/true)) {
+      return ret;
+    }
     return nullptr;
+  }
+
+  // Combine a signed comparison against 0 with another comparison of the same
+  // integer against a constant into a single unsigned comparison when combined
+  // with AND (or OR, via De Morgan's law). `firstExpr` must evaluate before
+  // `secondExpr`.
+  //   (x >=_s 0) && (x <=_s C)  =>  x <=_u C   (for C >= 0)
+  //   (x >=_s 0) && (x <_s  C)  =>  x <_u  C   (for C >= 0)
+  //   (x <_s  0) && (x >=_s C)  =>  x >=_u C   (for C < 0)
+  //   (x <_s  0) && (x >_s  C)  =>  x >_u  C   (for C < 0)
+  // And the OR duals:
+  //   (x <_s  0) || (x >_s  C)  =>  x >_u  C   (for C >= 0)
+  //   (x <_s  0) || (x >=_s C)  =>  x >=_u C   (for C >= 0)
+  //   (x >=_s 0) || (x <_s  C)  =>  x <_u  C   (for C < 0)
+  //   (x >=_s 0) || (x <=_s C)  =>  x <=_u C   (for C < 0)
+  Expression* combineSignedZeroRange(Expression* firstExpr,
+                                     Expression* secondExpr,
+                                     bool isAnd,
+                                     bool invertFirst = false) {
+    using namespace Abstract;
+    using namespace Match;
+
+    auto* first = firstExpr->dynCast<Binary>();
+    auto* second = secondExpr->dynCast<Binary>();
+    if (!first || !second || first->type != Type::i32 ||
+        second->type != Type::i32) {
+      return nullptr;
+    }
+    auto type = first->left->type;
+    if (!type.isInteger() || second->left->type != type) {
+      return nullptr;
+    }
+    auto firstOp = first->op;
+    auto secondOp = second->op;
+    if (invertFirst) {
+      firstOp = invertBinaryOp(firstOp);
+    }
+    if (!isAnd) {
+      firstOp = invertBinaryOp(firstOp);
+      secondOp = invertBinaryOp(secondOp);
+    }
+    if (firstOp == InvalidBinary || secondOp == InvalidBinary) {
+      return nullptr;
+    }
+
+    auto tryMatch = [&](Binary* zeroBin,
+                        BinaryOp zeroOp,
+                        Binary* otherBin,
+                        BinaryOp otherOp) -> Expression* {
+      Const *zeroConst, *c;
+      if (!matches(zeroBin->right, ival(&zeroConst)) ||
+          !zeroConst->value.isZero() || !matches(otherBin->right, ival(&c))) {
+        return nullptr;
+      }
+      BinaryOp newOp = InvalidBinary;
+      Binary* reuse = otherBin;
+      if (zeroOp == getBinary(type, GeS) && !c->value.isNegative()) {
+        if (otherOp == getBinary(type, LeS)) {
+          if (c->value.isSignedMax()) {
+            // Keep the smaller comparison against 0 when the upper bound is
+            // already the signed maximum (possible when the input has effects).
+            newOp = zeroOp;
+            reuse = zeroBin;
+          } else {
+            newOp = getBinary(type, LeU);
+          }
+        } else if (otherOp == getBinary(type, LtS) ||
+                   // x <_s INT_MAX and x <=_s INT_MAX - 1 canonicalize here.
+                   (otherOp == getBinary(type, Ne) && c->value.isSignedMax())) {
+          newOp = getBinary(type, LtU);
+        }
+      } else if (zeroOp == getBinary(type, LtS) && c->value.isNegative()) {
+        if (otherOp == getBinary(type, GeS)) {
+          if (c->value.isSignedMin()) {
+            newOp = zeroOp;
+            reuse = zeroBin;
+          } else {
+            newOp = getBinary(type, GeU);
+          }
+        } else if (otherOp == getBinary(type, GtS) ||
+                   // x >_s INT_MIN and x >=_s INT_MIN + 1 canonicalize here.
+                   (otherOp == getBinary(type, Ne) && c->value.isSignedMin())) {
+          newOp = getBinary(type, GtU);
+        }
+      }
+      if (newOp == InvalidBinary ||
+          !areConsecutiveInputsEqualAndFoldable(first->left, second->left)) {
+        return nullptr;
+      }
+      reuse->op = isAnd ? newOp : invertBinaryOp(newOp);
+      reuse->left = first->left;
+      return reuse;
+    };
+
+    if (auto* ret = tryMatch(first, firstOp, second, secondOp)) {
+      return ret;
+    }
+    return tryMatch(second, secondOp, first, firstOp);
   }
 
   // Bitwise AND of a value with bits in [0, n) and a constant with no bits in
@@ -4313,6 +4430,10 @@ private:
         bx->left = by;
         return bx;
       }
+    }
+    if (auto* ret =
+          combineSignedZeroRange(curr->left, curr->right, /*isAnd=*/false)) {
+      return ret;
     }
     return nullptr;
   }

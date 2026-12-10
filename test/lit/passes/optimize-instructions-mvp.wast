@@ -19779,4 +19779,1003 @@
       (i32.const 1)
     )
   )
+
+  ;; CHECK:      (func $signed-zero-range-and-i32-le (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.le_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-le (param $x i32) (result i32)
+    (i32.and
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.le_s
+        (local.get $x)
+        (i32.const 10)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-lt (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.lt_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-lt (param $x i32) (result i32)
+    (i32.and
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 10)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-reversed-order (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.le_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-reversed-order (param $x i32) (result i32)
+    (i32.and
+      (i32.le_s
+        (local.get $x)
+        (i32.const 10)
+      )
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-reversed-operands (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.le_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-reversed-operands (param $x i32) (result i32)
+    (i32.and
+      (i32.le_s
+        (i32.const 0)
+        (local.get $x)
+      )
+      (i32.ge_s
+        (i32.const 10)
+        (local.get $x)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-gt-neg1 (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.le_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-gt-neg1 (param $x i32) (result i32)
+    (i32.and
+      (i32.gt_s
+        (local.get $x)
+        (i32.const -1)
+      )
+      (i32.le_s
+        (local.get $x)
+        (i32.const 10)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-le-zero (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.eqz
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-le-zero (param $x i32) (result i32)
+    (i32.and
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.le_s
+        (local.get $x)
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-lt-zero (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.const 0)
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-lt-zero (param $x i32) (result i32)
+    (i32.and
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-lt-one (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.eqz
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-lt-one (param $x i32) (result i32)
+    (i32.and
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 1)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-le-smax-minus-1 (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.lt_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 2147483647)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-le-smax-minus-1 (param $x i32) (result i32)
+    (i32.and
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.le_s
+        (local.get $x)
+        (i32.const 2147483646)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-lt-smax (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.lt_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 2147483647)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-lt-smax (param $x i32) (result i32)
+    (i32.and
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 2147483647)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-le-smax-tee (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.ge_s
+  ;; CHECK-NEXT:   (local.tee $x
+  ;; CHECK-NEXT:    (i32.load
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (i32.const 0)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-le-smax-tee (param $x i32) (result i32)
+    ;; Keep the cheaper comparison against 0 rather than emitting INT32_MAX.
+    (i32.and
+      (i32.le_s
+        (local.tee $x
+          (i32.load
+            (i32.const 0)
+          )
+        )
+        (i32.const 2147483647)
+      )
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-le-negative (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.and
+  ;; CHECK-NEXT:   (i32.le_s
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const -5)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (i32.ge_s
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const 0)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-le-negative (param $x i32) (result i32)
+    ;; Negative upper bound must not be rewritten to i32.le_u.
+    (i32.and
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.le_s
+        (local.get $x)
+        (i32.const -5)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-neg-ge (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.ge_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const -10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-neg-ge (param $x i32) (result i32)
+    (i32.and
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.ge_s
+        (local.get $x)
+        (i32.const -10)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-neg-gt (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.gt_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const -10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-neg-gt (param $x i32) (result i32)
+    (i32.and
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.gt_s
+        (local.get $x)
+        (i32.const -10)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-neg-ge-neg1 (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.eq
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const -1)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-neg-ge-neg1 (param $x i32) (result i32)
+    (i32.and
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.ge_s
+        (local.get $x)
+        (i32.const -1)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-neg-gt-neg2 (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.eq
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const -1)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-neg-gt-neg2 (param $x i32) (result i32)
+    (i32.and
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.gt_s
+        (local.get $x)
+        (i32.const -2)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-neg-ge-smin-plus-1 (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.gt_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const -2147483648)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-neg-ge-smin-plus-1 (param $x i32) (result i32)
+    (i32.and
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.ge_s
+        (local.get $x)
+        (i32.const -2147483647)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-neg-gt-smin (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.gt_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const -2147483648)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-neg-gt-smin (param $x i32) (result i32)
+    (i32.and
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.gt_s
+        (local.get $x)
+        (i32.const -2147483648)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-neg-ge-smin-tee (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.lt_s
+  ;; CHECK-NEXT:   (local.tee $x
+  ;; CHECK-NEXT:    (i32.load
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (i32.const 0)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-neg-ge-smin-tee (param $x i32) (result i32)
+    (i32.and
+      (i32.ge_s
+        (local.tee $x
+          (i32.load
+            (i32.const 0)
+          )
+        )
+        (i32.const -2147483648)
+      )
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-and-i32-neg-ge-positive (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.and
+  ;; CHECK-NEXT:   (i32.lt_s
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const 0)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (i32.ge_s
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const 5)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-and-i32-neg-ge-positive (param $x i32) (result i32)
+    ;; Non-negative lower bound must not be rewritten to i32.ge_u.
+    (i32.and
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 5)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-or-i32-gt (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.gt_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-or-i32-gt (param $x i32) (result i32)
+    (i32.or
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.gt_s
+        (local.get $x)
+        (i32.const 10)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-or-i32-ge (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.ge_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-or-i32-ge (param $x i32) (result i32)
+    (i32.or
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 10)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-or-i32-ge-smax (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.ge_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 2147483647)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-or-i32-ge-smax (param $x i32) (result i32)
+    (i32.or
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 2147483647)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-or-i32-gt-smax-tee (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.lt_s
+  ;; CHECK-NEXT:   (local.tee $x
+  ;; CHECK-NEXT:    (i32.load
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (i32.const 0)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-or-i32-gt-smax-tee (param $x i32) (result i32)
+    (i32.or
+      (i32.gt_s
+        (local.tee $x
+          (i32.load
+            (i32.const 0)
+          )
+        )
+        (i32.const 2147483647)
+      )
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-or-i32-neg-lt (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.lt_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const -10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-or-i32-neg-lt (param $x i32) (result i32)
+    (i32.or
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.lt_s
+        (local.get $x)
+        (i32.const -10)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-or-i32-neg-le (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.le_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const -10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-or-i32-neg-le (param $x i32) (result i32)
+    (i32.or
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.le_s
+        (local.get $x)
+        (i32.const -10)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-or-i32-neg-le-smin (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.le_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const -2147483648)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-or-i32-neg-le-smin (param $x i32) (result i32)
+    (i32.or
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.le_s
+        (local.get $x)
+        (i32.const -2147483648)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-or-i32-neg-lt-smin-tee (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.ge_s
+  ;; CHECK-NEXT:   (local.tee $x
+  ;; CHECK-NEXT:    (i32.load
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (i32.const 0)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-or-i32-neg-lt-smin-tee (param $x i32) (result i32)
+    (i32.or
+      (i32.lt_s
+        (local.tee $x
+          (i32.load
+            (i32.const 0)
+          )
+        )
+        (i32.const -2147483648)
+      )
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-or-i32-gt-zero (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.ne
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 0)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-or-i32-gt-zero (param $x i32) (result i32)
+    (i32.or
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.gt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-or-i32-ge-zero (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.const 1)
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-or-i32-ge-zero (param $x i32) (result i32)
+    (i32.or
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-i64 (param $x i64) (result i32)
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.le_u
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i64.const 10)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.ge_u
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i64.const -10)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.gt_u
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i64.const 10)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.lt_u
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i64.const -10)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i64.lt_u
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i64.const 9223372036854775807)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (i64.gt_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i64.const -9223372036854775808)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-i64 (param $x i64) (result i32)
+    (drop
+      (i32.and
+        (i64.ge_s
+          (local.get $x)
+          (i64.const 0)
+        )
+        (i64.le_s
+          (local.get $x)
+          (i64.const 10)
+        )
+      )
+    )
+    (drop
+      (i32.and
+        (i64.lt_s
+          (local.get $x)
+          (i64.const 0)
+        )
+        (i64.ge_s
+          (local.get $x)
+          (i64.const -10)
+        )
+      )
+    )
+    (drop
+      (i32.or
+        (i64.lt_s
+          (local.get $x)
+          (i64.const 0)
+        )
+        (i64.gt_s
+          (local.get $x)
+          (i64.const 10)
+        )
+      )
+    )
+    (drop
+      (i32.or
+        (i64.ge_s
+          (local.get $x)
+          (i64.const 0)
+        )
+        (i64.lt_s
+          (local.get $x)
+          (i64.const -10)
+        )
+      )
+    )
+    (drop
+      (i32.and
+        (i64.ge_s
+          (local.get $x)
+          (i64.const 0)
+        )
+        (i64.le_s
+          (local.get $x)
+          (i64.const 9223372036854775806)
+        )
+      )
+    )
+    (i32.and
+      (i64.lt_s
+        (local.get $x)
+        (i64.const 0)
+      )
+      (i64.ge_s
+        (local.get $x)
+        (i64.const -9223372036854775807)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-if-and (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.le_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-if-and (param $x i32) (result i32)
+    (if (result i32)
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (then
+        (i32.le_s
+          (local.get $x)
+          (i32.const 10)
+        )
+      )
+      (else
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-if-and-inverted (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.le_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-if-and-inverted (param $x i32) (result i32)
+    (if (result i32)
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (then
+        (i32.const 0)
+      )
+      (else
+        (i32.le_s
+          (local.get $x)
+          (i32.const 10)
+        )
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-if-or (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.gt_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-if-or (param $x i32) (result i32)
+    (if (result i32)
+      (i32.lt_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (then
+        (i32.const 1)
+      )
+      (else
+        (i32.gt_s
+          (local.get $x)
+          (i32.const 10)
+        )
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-if-or-inverted (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.gt_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-if-or-inverted (param $x i32) (result i32)
+    (if (result i32)
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (then
+        (i32.gt_s
+          (local.get $x)
+          (i32.const 10)
+        )
+      )
+      (else
+        (i32.const 1)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-if-reversed-and-tee (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.ge_s
+  ;; CHECK-NEXT:   (local.tee $x
+  ;; CHECK-NEXT:    (i32.load
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (i32.const 0)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-if-reversed-and-tee (param $x i32) (result i32)
+    (if (result i32)
+      (i32.gt_s
+        (local.tee $x
+          (i32.load
+            (i32.const 0)
+          )
+        )
+        (i32.const 2147483647)
+      )
+      (then
+        (i32.const 0)
+      )
+      (else
+        (i32.ge_s
+          (local.get $x)
+          (i32.const 0)
+        )
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-if-non-bool-const (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (if (result i32)
+  ;; CHECK-NEXT:   (i32.ge_s
+  ;; CHECK-NEXT:    (local.get $x)
+  ;; CHECK-NEXT:    (i32.const 0)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (then
+  ;; CHECK-NEXT:    (i32.le_s
+  ;; CHECK-NEXT:     (local.get $x)
+  ;; CHECK-NEXT:     (i32.const 10)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (else
+  ;; CHECK-NEXT:    (i32.const 2)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-if-non-bool-const (param $x i32) (result i32)
+    (if (result i32)
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+      (then
+        (i32.le_s
+          (local.get $x)
+          (i32.const 10)
+        )
+      )
+      (else
+        (i32.const 2)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-select (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (i32.le_u
+  ;; CHECK-NEXT:   (local.get $x)
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-select (param $x i32) (result i32)
+    (select
+      (i32.le_s
+        (local.get $x)
+        (i32.const 10)
+      )
+      (i32.const 0)
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-tee-and-get (param $x i32) (result i32)
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i32.le_u
+  ;; CHECK-NEXT:    (local.tee $x
+  ;; CHECK-NEXT:     (i32.load
+  ;; CHECK-NEXT:      (i32.const 0)
+  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i32.const 10)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (i32.le_u
+  ;; CHECK-NEXT:   (local.tee $x
+  ;; CHECK-NEXT:    (i32.load
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (i32.const 10)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-tee-and-get (param $x i32) (result i32)
+    (drop
+      (i32.and
+        (i32.ge_s
+          (local.tee $x
+            (i32.load
+              (i32.const 0)
+            )
+          )
+          (i32.const 0)
+        )
+        (i32.le_s
+          (local.get $x)
+          (i32.const 10)
+        )
+      )
+    )
+    (i32.and
+      (i32.le_s
+        (local.tee $x
+          (i32.load
+            (i32.const 0)
+          )
+        )
+        (i32.const 10)
+      )
+      (i32.ge_s
+        (local.get $x)
+        (i32.const 0)
+      )
+    )
+  )
+  ;; CHECK:      (func $signed-zero-range-no-fold (param $x i32) (param $y i32) (param $z i64) (result i32)
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i32.and
+  ;; CHECK-NEXT:    (i32.le_s
+  ;; CHECK-NEXT:     (local.get $y)
+  ;; CHECK-NEXT:     (i32.const 10)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i32.ge_s
+  ;; CHECK-NEXT:     (local.get $x)
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (i32.and
+  ;; CHECK-NEXT:    (i32.ge_s
+  ;; CHECK-NEXT:     (local.get $x)
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i64.le_s
+  ;; CHECK-NEXT:     (local.get $z)
+  ;; CHECK-NEXT:     (i64.const 10)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (i32.and
+  ;; CHECK-NEXT:   (i32.le_s
+  ;; CHECK-NEXT:    (i32.load
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i32.const 10)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (i32.ge_s
+  ;; CHECK-NEXT:    (i32.load
+  ;; CHECK-NEXT:     (i32.const 0)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i32.const 0)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $signed-zero-range-no-fold (param $x i32) (param $y i32) (param $z i64) (result i32)
+    ;; Different locals.
+    (drop
+      (i32.and
+        (i32.ge_s
+          (local.get $x)
+          (i32.const 0)
+        )
+        (i32.le_s
+          (local.get $y)
+          (i32.const 10)
+        )
+      )
+    )
+    ;; Mismatched integer widths.
+    (drop
+      (i32.and
+        (i32.ge_s
+          (local.get $x)
+          (i32.const 0)
+        )
+        (i64.le_s
+          (local.get $z)
+          (i64.const 10)
+        )
+      )
+    )
+    ;; Impure repeated load cannot be folded.
+    (i32.and
+      (i32.ge_s
+        (i32.load
+          (i32.const 0)
+        )
+        (i32.const 0)
+      )
+      (i32.le_s
+        (i32.load
+          (i32.const 0)
+        )
+        (i32.const 10)
+      )
+    )
+  )
 )

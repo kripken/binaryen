@@ -5791,26 +5791,11 @@
   ;; CHECK-NEXT: )
   ;; OPTIN:      (func $three.contradiction.middle (type $0) (param $x i32)
   ;; OPTIN-NEXT:  (if
-  ;; OPTIN-NEXT:   (i32.and
-  ;; OPTIN-NEXT:    (i32.eqz
-  ;; OPTIN-NEXT:     (local.get $x)
-  ;; OPTIN-NEXT:    )
-  ;; OPTIN-NEXT:    (i32.and
-  ;; OPTIN-NEXT:     (i32.lt_s
-  ;; OPTIN-NEXT:      (local.get $x)
-  ;; OPTIN-NEXT:      (i32.const 0)
-  ;; OPTIN-NEXT:     )
-  ;; OPTIN-NEXT:     (i32.ge_s
-  ;; OPTIN-NEXT:      (local.get $x)
-  ;; OPTIN-NEXT:      (i32.const 0)
-  ;; OPTIN-NEXT:     )
-  ;; OPTIN-NEXT:    )
-  ;; OPTIN-NEXT:   )
+  ;; OPTIN-NEXT:   (i32.const 0)
   ;; OPTIN-NEXT:   (then
   ;; OPTIN-NEXT:    (drop
-  ;; OPTIN-NEXT:     (block
-  ;; OPTIN-NEXT:      (unreachable)
-  ;; OPTIN-NEXT:      (unreachable)
+  ;; OPTIN-NEXT:     (i32.eqz
+  ;; OPTIN-NEXT:      (local.get $x)
   ;; OPTIN-NEXT:     )
   ;; OPTIN-NEXT:    )
   ;; OPTIN-NEXT:   )
