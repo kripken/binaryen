@@ -30,15 +30,15 @@
   (type $FuncArray (array (mut funcref)))
   (type $Func (func (param i32) (result i32)))
 
-  ;; CHECK:      (import "a" "c" (func $get-nullable (type $33) (result (ref null $A))))
+  ;; CHECK:      (import "a" "c" (func $get-nullable (type $34) (result (ref null $A))))
   (import "a" "c" (func $get-nullable (result (ref null $A))))
-  ;; CHECK:      (import "a" "d" (func $may-throw (type $34) (result i32)))
+  ;; CHECK:      (import "a" "d" (func $may-throw (type $35) (result i32)))
   (import "a" "d" (func $may-throw (result i32)))
   ;; CHECK:      (data $data "abcd")
 
   ;; CHECK:      (elem $elem func)
 
-  ;; CHECK:      (tag $tag (type $32))
+  ;; CHECK:      (tag $tag (type $33))
   (tag $tag)
   (data $data "abcd")
   (elem $elem func)
@@ -172,7 +172,7 @@
     )
   )
 
-  ;; CHECK:      (func $from-non-null-param (type $35) (param $a (ref null $A)) (param $b (ref $A)) (result i32)
+  ;; CHECK:      (func $from-non-null-param (type $36) (param $a (ref null $A)) (param $b (ref $A)) (result i32)
   ;; CHECK-NEXT:  (if
   ;; CHECK-NEXT:   (ref.is_null
   ;; CHECK-NEXT:    (local.get $a)
@@ -362,7 +362,7 @@
     )
   )
 
-  ;; CHECK:      (func $contradiction-before-non-null (type $36) (param $p (ref any))
+  ;; CHECK:      (func $contradiction-before-non-null (type $37) (param $p (ref any))
   ;; CHECK-NEXT:  (local $a anyref)
   ;; CHECK-NEXT:  (local $b anyref)
   ;; CHECK-NEXT:  (local.set $a
@@ -405,7 +405,7 @@
     )
   )
 
-  ;; CHECK:      (func $contradiction-before-non-null-nullable-param (type $37) (param $p anyref)
+  ;; CHECK:      (func $contradiction-before-non-null-nullable-param (type $38) (param $p anyref)
   ;; CHECK-NEXT:  (local $a anyref)
   ;; CHECK-NEXT:  (local $b anyref)
   ;; CHECK-NEXT:  (local.set $a
@@ -530,7 +530,7 @@
     )
   )
 
-  ;; CHECK:      (func $loop-array-len-bound (type $38) (param $arr (ref $Array))
+  ;; CHECK:      (func $loop-array-len-bound (type $39) (param $arr (ref $Array))
   ;; CHECK-NEXT:  (local $i i32)
   ;; CHECK-NEXT:  (loop $loop
   ;; CHECK-NEXT:   (if
@@ -623,7 +623,7 @@
     )
   )
 
-  ;; CHECK:      (func $ref-as-convert-does-not-trap (type $39) (param $a anyref) (param $e externref)
+  ;; CHECK:      (func $ref-as-convert-does-not-trap (type $40) (param $a anyref) (param $e externref)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (extern.convert_any
   ;; CHECK-NEXT:    (local.get $a)
@@ -780,7 +780,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-get-already-non-null (type $40) (param $a (ref $A)) (result i32)
+  ;; CHECK:      (func $struct-get-already-non-null (type $24) (param $a (ref $A)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.get $A 0
   ;; CHECK-NEXT:    (local.get $a)
@@ -879,6 +879,72 @@
         (local.get $a)
       )
       (i32.const 42)
+    )
+    (ref.is_null
+      (local.get $a)
+    )
+  )
+
+  ;; CHECK:      (func $struct-set-get-fallthrough-modify-in-later-child (type $18) (param $a (ref null $MutA)) (param $b (ref null $MutA)) (result i32)
+  ;; CHECK-NEXT:  (struct.set $MutA 0
+  ;; CHECK-NEXT:   (block (result (ref null $MutA))
+  ;; CHECK-NEXT:    (local.get $a)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:   (block (result i32)
+  ;; CHECK-NEXT:    (local.set $a
+  ;; CHECK-NEXT:     (local.get $b)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:    (i32.const 42)
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (ref.is_null
+  ;; CHECK-NEXT:   (local.get $a)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $struct-set-get-fallthrough-modify-in-later-child (param $a (ref null $MutA)) (param $b (ref null $MutA)) (result i32)
+    ;; We look through the block fallthrough to find $a, and must still check
+    ;; later children of the struct.set for writes to $a. The write stops us
+    ;; from optimizing later.
+    (struct.set $MutA 0
+      (block (result (ref null $MutA))
+        (local.get $a)
+      )
+      (block (result i32)
+        (local.set $a
+          (local.get $b)
+        )
+        (i32.const 42)
+      )
+    )
+    (ref.is_null
+      (local.get $a)
+    )
+  )
+
+  ;; CHECK:      (func $struct-get-already-non-null-fallthrough (type $24) (param $a (ref $A)) (result i32)
+  ;; CHECK-NEXT:  (drop
+  ;; CHECK-NEXT:   (struct.get $A 0
+  ;; CHECK-NEXT:    (block (result (ref null $A))
+  ;; CHECK-NEXT:     (local.get $a)
+  ;; CHECK-NEXT:    )
+  ;; CHECK-NEXT:   )
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT:  (ref.is_null
+  ;; CHECK-NEXT:   (local.get $a)
+  ;; CHECK-NEXT:  )
+  ;; CHECK-NEXT: )
+  (func $struct-get-already-non-null-fallthrough (param $a (ref $A)) (result i32)
+    ;; Non-nullable local widened via a nullable block result type: no-op for
+    ;; trapOnNull (we could infer the ref.is_null, but the type alone is enough
+    ;; for that, so we leave it for other passes - adding a constraint for this
+    ;; would reduce our ability to optimize other things, as we have a limit on
+    ;; the number of active constraints).
+    (drop
+      (struct.get $A 0
+        (block (result (ref null $A))
+          (local.get $a)
+        )
+      )
     )
     (ref.is_null
       (local.get $a)
@@ -1083,7 +1149,7 @@
     (local.get $x)
   )
 
-  ;; CHECK:      (func $struct-get-loop (type $18) (param $a (ref null $A)) (param $c i32)
+  ;; CHECK:      (func $struct-get-loop (type $19) (param $a (ref null $A)) (param $c i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.get $A 0
   ;; CHECK-NEXT:    (local.get $a)
@@ -1118,7 +1184,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-get-loop-overwrite (type $18) (param $a (ref null $A)) (param $c i32)
+  ;; CHECK:      (func $struct-get-loop-overwrite (type $19) (param $a (ref null $A)) (param $c i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.get $A 0
   ;; CHECK-NEXT:    (local.get $a)
@@ -1161,7 +1227,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-get-loop-overwrite-non-null (type $18) (param $a (ref null $A)) (param $c i32)
+  ;; CHECK:      (func $struct-get-loop-overwrite-non-null (type $19) (param $a (ref null $A)) (param $c i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.get $A 0
   ;; CHECK-NEXT:    (local.get $a)
@@ -1247,7 +1313,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-set-modify-in-later-child (type $23) (param $a (ref null $MutA)) (param $b (ref null $MutA)) (result i32)
+  ;; CHECK:      (func $struct-set-modify-in-later-child (type $18) (param $a (ref null $MutA)) (param $b (ref null $MutA)) (result i32)
   ;; CHECK-NEXT:  (struct.set $MutA 0
   ;; CHECK-NEXT:   (local.get $a)
   ;; CHECK-NEXT:   (block (result i32)
@@ -1319,7 +1385,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-set-modify-other-local (type $23) (param $a (ref null $MutA)) (param $b (ref null $MutA)) (result i32)
+  ;; CHECK:      (func $struct-set-modify-other-local (type $18) (param $a (ref null $MutA)) (param $b (ref null $MutA)) (result i32)
   ;; CHECK-NEXT:  (struct.set $MutA 0
   ;; CHECK-NEXT:   (local.get $a)
   ;; CHECK-NEXT:   (block (result i32)
@@ -1392,7 +1458,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-new-desc (type $24) (param $d (ref null (exact $Desc))) (result i32)
+  ;; CHECK:      (func $struct-new-desc (type $25) (param $d (ref null (exact $Desc))) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.new_default_desc $DescStruct
   ;; CHECK-NEXT:    (local.get $d)
@@ -1445,7 +1511,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-new-desc-known-null (type $24) (param $d (ref null (exact $Desc))) (result i32)
+  ;; CHECK:      (func $struct-new-desc-known-null (type $25) (param $d (ref null (exact $Desc))) (result i32)
   ;; CHECK-NEXT:  (local.set $d
   ;; CHECK-NEXT:   (ref.null none)
   ;; CHECK-NEXT:  )
@@ -1473,7 +1539,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-rmw (type $25) (param $s (ref null $SharedStruct)) (result i32)
+  ;; CHECK:      (func $struct-rmw (type $26) (param $s (ref null $SharedStruct)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.atomic.rmw.add $SharedStruct 0
   ;; CHECK-NEXT:    (local.get $s)
@@ -1494,7 +1560,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-rmw-modify (type $26) (param $s (ref null $SharedStruct)) (param $other (ref null $SharedStruct)) (result i32)
+  ;; CHECK:      (func $struct-rmw-modify (type $27) (param $s (ref null $SharedStruct)) (param $other (ref null $SharedStruct)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.atomic.rmw.add $SharedStruct 0
   ;; CHECK-NEXT:    (local.get $s)
@@ -1527,7 +1593,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-cmpxchg (type $25) (param $s (ref null $SharedStruct)) (result i32)
+  ;; CHECK:      (func $struct-cmpxchg (type $26) (param $s (ref null $SharedStruct)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.atomic.rmw.cmpxchg $SharedStruct 0
   ;; CHECK-NEXT:    (local.get $s)
@@ -1550,7 +1616,7 @@
     )
   )
 
-  ;; CHECK:      (func $struct-cmpxchg-modify (type $26) (param $s (ref null $SharedStruct)) (param $other (ref null $SharedStruct)) (result i32)
+  ;; CHECK:      (func $struct-cmpxchg-modify (type $27) (param $s (ref null $SharedStruct)) (param $other (ref null $SharedStruct)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.atomic.rmw.cmpxchg $SharedStruct 0
   ;; CHECK-NEXT:    (local.get $s)
@@ -1740,7 +1806,7 @@
     )
   )
 
-  ;; CHECK:      (func $array-copy-modify-dest-only (type $27) (param $dest (ref null $Array)) (param $src (ref null $Array)) (param $other (ref null $Array)) (result i32)
+  ;; CHECK:      (func $array-copy-modify-dest-only (type $28) (param $dest (ref null $Array)) (param $src (ref null $Array)) (param $other (ref null $Array)) (result i32)
   ;; CHECK-NEXT:  (array.copy $Array $Array
   ;; CHECK-NEXT:   (local.get $dest)
   ;; CHECK-NEXT:   (block (result i32)
@@ -1785,7 +1851,7 @@
     )
   )
 
-  ;; CHECK:      (func $array-copy-modify-src-only (type $27) (param $dest (ref null $Array)) (param $src (ref null $Array)) (param $other (ref null $Array)) (result i32)
+  ;; CHECK:      (func $array-copy-modify-src-only (type $28) (param $dest (ref null $Array)) (param $src (ref null $Array)) (param $other (ref null $Array)) (result i32)
   ;; CHECK-NEXT:  (array.copy $Array $Array
   ;; CHECK-NEXT:   (local.get $dest)
   ;; CHECK-NEXT:   (i32.const 0)
@@ -1889,7 +1955,7 @@
     )
   )
 
-  ;; CHECK:      (func $array-rmw (type $28) (param $a (ref null $SharedArray)) (result i32)
+  ;; CHECK:      (func $array-rmw (type $29) (param $a (ref null $SharedArray)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (array.atomic.rmw.add $SharedArray
   ;; CHECK-NEXT:    (local.get $a)
@@ -1912,7 +1978,7 @@
     )
   )
 
-  ;; CHECK:      (func $array-rmw-modify (type $29) (param $a (ref null $SharedArray)) (param $other (ref null $SharedArray)) (result i32)
+  ;; CHECK:      (func $array-rmw-modify (type $30) (param $a (ref null $SharedArray)) (param $other (ref null $SharedArray)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (array.atomic.rmw.add $SharedArray
   ;; CHECK-NEXT:    (local.get $a)
@@ -1947,7 +2013,7 @@
     )
   )
 
-  ;; CHECK:      (func $array-cmpxchg (type $28) (param $a (ref null $SharedArray)) (result i32)
+  ;; CHECK:      (func $array-cmpxchg (type $29) (param $a (ref null $SharedArray)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (array.atomic.rmw.cmpxchg $SharedArray
   ;; CHECK-NEXT:    (local.get $a)
@@ -1972,7 +2038,7 @@
     )
   )
 
-  ;; CHECK:      (func $array-cmpxchg-modify (type $29) (param $a (ref null $SharedArray)) (param $other (ref null $SharedArray)) (result i32)
+  ;; CHECK:      (func $array-cmpxchg-modify (type $30) (param $a (ref null $SharedArray)) (param $other (ref null $SharedArray)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (array.atomic.rmw.cmpxchg $SharedArray
   ;; CHECK-NEXT:    (local.get $a)
@@ -2009,7 +2075,7 @@
     )
   )
 
-  ;; CHECK:      (func $ref-cast-non-null (type $30) (param $a anyref) (result i32)
+  ;; CHECK:      (func $ref-cast-non-null (type $31) (param $a anyref) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (ref.cast (ref $A)
   ;; CHECK-NEXT:    (local.get $a)
@@ -2029,7 +2095,7 @@
     )
   )
 
-  ;; CHECK:      (func $ref-cast-nullable (type $30) (param $a anyref) (result i32)
+  ;; CHECK:      (func $ref-cast-nullable (type $31) (param $a anyref) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (ref.cast (ref null $A)
   ;; CHECK-NEXT:    (local.get $a)
@@ -2367,7 +2433,7 @@
     )
   )
 
-  ;; CHECK:      (func $i31-get-s (type $19) (param $x i31ref) (result i32)
+  ;; CHECK:      (func $i31-get-s (type $20) (param $x i31ref) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (i31.get_s
   ;; CHECK-NEXT:    (local.get $x)
@@ -2386,7 +2452,7 @@
     )
   )
 
-  ;; CHECK:      (func $i31-get-u (type $19) (param $x i31ref) (result i32)
+  ;; CHECK:      (func $i31-get-u (type $20) (param $x i31ref) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (i31.get_u
   ;; CHECK-NEXT:    (local.get $x)
@@ -2405,7 +2471,7 @@
     )
   )
 
-  ;; CHECK:      (func $i31-get-known-null (type $19) (param $x i31ref) (result i32)
+  ;; CHECK:      (func $i31-get-known-null (type $20) (param $x i31ref) (result i32)
   ;; CHECK-NEXT:  (local.set $x
   ;; CHECK-NEXT:   (ref.null none)
   ;; CHECK-NEXT:  )
@@ -2687,7 +2753,7 @@
     )
   )
 
-  ;; CHECK:      (func $array-load (type $20) (param $a (ref null $I8Array)) (result i32)
+  ;; CHECK:      (func $array-load (type $21) (param $a (ref null $I8Array)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (i32.load (type $I8Array)
   ;; CHECK-NEXT:    (local.get $a)
@@ -2708,7 +2774,7 @@
     )
   )
 
-  ;; CHECK:      (func $array-store (type $20) (param $a (ref null $I8Array)) (result i32)
+  ;; CHECK:      (func $array-store (type $21) (param $a (ref null $I8Array)) (result i32)
   ;; CHECK-NEXT:  (i32.store (type $I8Array)
   ;; CHECK-NEXT:   (local.get $a)
   ;; CHECK-NEXT:   (i32.const 0)
@@ -2785,7 +2851,7 @@
     )
   )
 
-  ;; CHECK:      (func $string-new-lossy-utf8-array (type $20) (param $a (ref null $I8Array)) (result i32)
+  ;; CHECK:      (func $string-new-lossy-utf8-array (type $21) (param $a (ref null $I8Array)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (string.new_lossy_utf8_array
   ;; CHECK-NEXT:    (local.get $a)
@@ -3050,7 +3116,7 @@
     )
   )
 
-  ;; CHECK:      (func $string-wtf16-get (type $31) (param $s stringref) (result i32)
+  ;; CHECK:      (func $string-wtf16-get (type $32) (param $s stringref) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (stringview_wtf16.get_codeunit
   ;; CHECK-NEXT:    (local.get $s)
@@ -3071,7 +3137,7 @@
     )
   )
 
-  ;; CHECK:      (func $string-slice-wtf (type $31) (param $s stringref) (result i32)
+  ;; CHECK:      (func $string-slice-wtf (type $32) (param $s stringref) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (stringview_wtf16.slice
   ;; CHECK-NEXT:    (local.get $s)
