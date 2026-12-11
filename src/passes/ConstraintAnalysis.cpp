@@ -228,6 +228,7 @@ struct ConstraintAnalysis
     // through a fallthrough to find that local.get/local.tee.
     auto* fallthrough = getFallthroughStoppingAtTee(ref);
     Index index;
+    // TODO: use getLocal once that lands
     if (auto* get = fallthrough->dynCast<LocalGet>()) {
       index = get->index;
     } else if (auto* tee = fallthrough->dynCast<LocalSet>()) {
@@ -240,11 +241,8 @@ struct ConstraintAnalysis
       return;
     }
 
-    // If it is non-nullable then the type proves non-nullability anyhow, and we
-    // are not needed. Also check the local's own type, since `ref` may widen a
-    // non-nullable fallthrough local (e.g. via a block result type).
-    if (!ref->type.isNullableRef() ||
-        !getFunction()->getLocalType(index).isNullableRef()) {
+    // If the local is non-nullable then the type proves non-nullability anyhow.
+    if (getFunction()->getLocalType(index).isNonNullableRef()) {
       return;
     }
 
