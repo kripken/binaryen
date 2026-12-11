@@ -805,10 +805,8 @@
   ;; CHECK:      (func $struct-get-tee (type $7) (param $a (ref null $A)) (result i32)
   ;; CHECK-NEXT:  (drop
   ;; CHECK-NEXT:   (struct.get $A 0
-  ;; CHECK-NEXT:    (block (result (ref null $A))
-  ;; CHECK-NEXT:     (local.tee $a
-  ;; CHECK-NEXT:      (call $get-nullable)
-  ;; CHECK-NEXT:     )
+  ;; CHECK-NEXT:    (local.tee $a
+  ;; CHECK-NEXT:     (call $get-nullable)
   ;; CHECK-NEXT:    )
   ;; CHECK-NEXT:   )
   ;; CHECK-NEXT:  )
@@ -818,10 +816,8 @@
     ;; We can handle a local.tee, like a local.get, and optimize after.
     (drop
       (struct.get $A 0
-        (block (result (ref null $A))
-          (local.tee $a
-            (call $get-nullable)
-          )
+        (local.tee $a
+          (call $get-nullable)
         )
       )
     )
