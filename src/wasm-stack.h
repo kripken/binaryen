@@ -63,46 +63,36 @@ public:
   StackInst(MixedArena&) {}
 
   enum Op {
-    Basic,         // an instruction directly corresponding to a
-                   // non-control-flow Binaryen IR node
-    BlockBegin,    // the beginning of a block
-    BlockEnd,      // the ending of a block
-    IfBegin,       // the beginning of a if
-    IfElse,        // the else of a if
-    IfEnd,         // the ending of a if
-    LoopBegin,     // the beginning of a loop
-    LoopEnd,       // the ending of a loop
-    TryBegin,      // the beginning of a try
-    Catch,         // the catch within a try
-    CatchAll,      // the catch_all within a try
-    Delegate,      // the delegate within a try
-    TryEnd,        // the ending of a try
-    TryTableBegin, // the beginning of a try_table
-    TryTableEnd    // the ending of a try_table
+    // An instruction directly corresponding to a non-control-flow Binaryen IR
+    // node.
+    Basic,
+    // The beginning of a control-flow construct.
+    ControlFlowBegin,
+    // The ending of a control-flow construct.
+    ControlFlowEnd,
+    // The else marker within an If.
+    IfElse,
+    // A typed catch clause within a legacy Try.
+    Catch,
+    // A catch_all clause within a legacy Try.
+    CatchAll,
+    // A delegate marker ending a legacy Try.
+    Delegate
   } op;
 
   Expression* origin; // the expression this originates from
 
-  // the type - usually identical to the origin type, but e.g. wasm has no
-  // unreachable blocks, they must be none
-  Type type;
-
-  // For control-flow begin instructions (BlockBegin, IfBegin, LoopBegin,
-  // TryBegin, TryTableBegin), the input parameter types of the control-flow
-  // block signature.
+  // For control-flow begin instructions (ControlFlowBegin), the input
+  // parameter types of the control-flow block signature.
   Type params = Type::none;
 
-  bool isControlFlowBegin() const {
-    switch (op) {
-      case BlockBegin:
-      case IfBegin:
-      case LoopBegin:
-      case TryBegin:
-      case TryTableBegin:
-        return true;
-      default:
-        return false;
-    }
+  bool isControlFlow() const { return op != Basic; }
+  bool isControlFlowBegin() const { return op == ControlFlowBegin; }
+  bool isControlFlowEnd() const {
+    return op == ControlFlowEnd || op == Delegate;
+  }
+  bool isControlFlowBarrier() const {
+    return op != Basic && op != ControlFlowBegin;
   }
 };
 
@@ -227,11 +217,6 @@ private:
   // tuple.extracts. We can optimize these by getting only the local for the
   // extracted index.
   std::unordered_map<Expression*, Index> extractedGets;
-
-  // As an optimization, we do not need to use scratch locals for StringWTF16Get
-  // and StringSliceWTF if their non-string operands are already LocalGets.
-  // Record those LocalGets here.
-  std::unordered_set<LocalGet*> deferredGets;
 
   // Track which br_ifs need handling of their output values, which is the case
   // when they have a value that is more refined than the wasm type system
@@ -614,7 +599,13 @@ private:
 // StackIR in parallel, and then allows querying for the StackIR of individual
 // functions.
 class ModuleStackIR {
-  ModuleUtils::ParallelFunctionAnalysis<StackIR> analysis;
+  struct FuncInfo {
+    StackIR stackIR;
+    // Empty when all locals are retained; otherwise indexed by Binaryen IR
+    // local index, marking parameters and vars that still have uses.
+    std::vector<bool> usedLocals;
+  };
+  ModuleUtils::ParallelFunctionAnalysis<FuncInfo> analysis;
 
 public:
   ModuleStackIR(Module& wasm, const PassOptions& options);
@@ -622,11 +613,22 @@ public:
   // Get StackIR for a function, if it exists. (This allows some functions to
   // have it and others not, if we add such capability in the future.)
   StackIR* getStackIROrNull(Function* func) {
-    return find_or_null(analysis.map, func);
+    auto* info = find_or_null(analysis.map, func);
+    return info ? &info->stackIR : nullptr;
   }
 
   const StackIR* getStackIROrNull(Function* func) const {
-    return find_or_null(analysis.map, func);
+    auto* info = find_or_null(analysis.map, func);
+    return info ? &info->stackIR : nullptr;
+  }
+
+  bool isLocalUsed(Function* func, Index local) const {
+    auto* info = find_or_null(analysis.map, func);
+    if (!info || info->usedLocals.empty()) {
+      return true;
+    }
+    assert(local < info->usedLocals.size());
+    return info->usedLocals[local];
   }
 };
 
@@ -673,24 +675,21 @@ public:
                    FeatureSet features);
 
   void run();
+  std::vector<bool> getUsedLocals();
 
 private:
   void dce();
   void vacuum();
   void local2Stack();
+  void optimizeTupleTees(LazyLocalGraph& localGraph);
   void removeUnneededBlocks();
-  bool isControlFlowBarrier(StackInst* inst);
-  bool isControlFlowBegin(StackInst* inst);
-  bool isControlFlowEnd(StackInst* inst);
-  bool isControlFlow(StackInst* inst);
   void removeAt(Index i);
   Index getNumConsumedValues(StackInst* inst);
   bool isSingleUseSetGetPair(Index setIndex,
                              Index getIndex,
                              LazyLocalGraph& localGraph);
-  bool canRemoveSetGetPair(Index setIndex, Index getIndex);
+  bool canRemoveSet(Index setIndex, Index removedStart, Index removedEnd);
   bool isConsumedBySymmetricOp(Index getIndex);
-  std::unordered_set<LocalGet*> findStringViewDeferredGets();
 };
 
 // Generate and emit StackIR.

@@ -367,27 +367,29 @@ struct PrintExpressionContents
   using OverriddenVisitor<PrintExpressionContents>::visit;
 
   void visit(StackInst* inst) {
-    switch (inst->op) {
-      case StackInst::Basic:
-        visit(inst->origin);
-        break;
-      case StackInst::BlockBegin:
+    if (inst->op == StackInst::Basic) {
+      visit(inst->origin);
+      return;
+    }
+    assert(inst->op == StackInst::ControlFlowBegin);
+    switch (inst->origin->_id) {
+      case Expression::BlockId:
         visitBlock(inst->origin->cast<Block>(), inst->params);
         break;
-      case StackInst::IfBegin:
+      case Expression::IfId:
         visitIf(inst->origin->cast<If>(), inst->params);
         break;
-      case StackInst::LoopBegin:
+      case Expression::LoopId:
         visitLoop(inst->origin->cast<Loop>(), inst->params);
         break;
-      case StackInst::TryBegin:
+      case Expression::TryId:
         visitTry(inst->origin->cast<Try>(), inst->params);
         break;
-      case StackInst::TryTableBegin:
+      case Expression::TryTableId:
         visitTryTable(inst->origin->cast<TryTable>(), inst->params);
         break;
       default:
-        WASM_UNREACHABLE("unexpected op");
+        WASM_UNREACHABLE("unexpected control flow");
     }
   }
 
@@ -2610,8 +2612,7 @@ struct PrintExpressionContents
     [[maybe_unused]] bool valid =
       String::convertWTF16ToWTF8(wtf8, curr->string.view());
     assert(valid);
-    // TODO: Use wtf8.view() once we have C++20.
-    String::printEscaped(o, wtf8.str());
+    String::printEscaped(o, wtf8.view());
   }
   void visitStringMeasure(StringMeasure* curr) {
     switch (curr->op) {
@@ -3363,7 +3364,14 @@ void PrintSExpression::visitDefinedFunction(Function* curr) {
   printCodeAnnotations(curr->funcAnnotations);
   handleSignature(curr, true);
   incIndent();
+  StackIR* stackIR = nullptr;
+  if (moduleStackIR) {
+    stackIR = moduleStackIR->getStackIROrNull(curr);
+  }
   for (size_t i = curr->getVarIndexBase(); i < curr->getNumLocals(); i++) {
+    if (stackIR && !moduleStackIR->isLocalUsed(curr, i)) {
+      continue;
+    }
     doIndent(o, indent);
     o << '(';
     printMinor(o, "local ");
@@ -3372,10 +3380,6 @@ void PrintSExpression::visitDefinedFunction(Function* curr) {
     o << maybeNewLine;
   }
   // Print the body.
-  StackIR* stackIR = nullptr;
-  if (moduleStackIR) {
-    stackIR = moduleStackIR->getStackIROrNull(curr);
-  }
   if (stackIR) {
     printStackIR(stackIR, *this);
   } else {
@@ -3861,22 +3865,15 @@ printStackInst(StackInst* inst, std::ostream& o, Function* func) {
   PrintSExpression printer(o);
   switch (inst->op) {
     case StackInst::Basic:
-    case StackInst::BlockBegin:
-    case StackInst::IfBegin:
-    case StackInst::LoopBegin:
-    case StackInst::TryBegin:
-    case StackInst::TryTableBegin: {
+    case StackInst::ControlFlowBegin: {
       PrintExpressionContents(printer).visit(inst);
       break;
     }
-    case StackInst::BlockEnd:
-    case StackInst::IfEnd:
-    case StackInst::LoopEnd:
-    case StackInst::TryEnd:
-    case StackInst::TryTableEnd: {
+    case StackInst::ControlFlowEnd: {
       printMedium(o, "end");
       o << " ;; type: ";
-      printer.printType(inst->type);
+      auto type = inst->origin->type;
+      printer.printType(type == Type::unreachable ? Type::none : type);
       break;
     }
     case StackInst::IfElse: {
@@ -3929,26 +3926,20 @@ static std::ostream& printStackIR(StackIR* ir, PrintSExpression& printer) {
         PrintExpressionContents(printer).visit(inst->origin);
         break;
       }
-      case StackInst::TryBegin:
-        catchIndexStack.push_back(0);
-        [[fallthrough]];
-      case StackInst::BlockBegin:
-      case StackInst::IfBegin:
-      case StackInst::LoopBegin:
-      case StackInst::TryTableBegin: {
+      case StackInst::ControlFlowBegin: {
+        if (inst->origin->is<Try>()) {
+          catchIndexStack.push_back(0);
+        }
         controlFlowDepth++;
         doIndent();
         PrintExpressionContents(printer).visit(inst);
         indent++;
         break;
       }
-      case StackInst::TryEnd:
-        catchIndexStack.pop_back();
-        [[fallthrough]];
-      case StackInst::BlockEnd:
-      case StackInst::IfEnd:
-      case StackInst::LoopEnd:
-      case StackInst::TryTableEnd: {
+      case StackInst::ControlFlowEnd: {
+        if (inst->origin->is<Try>()) {
+          catchIndexStack.pop_back();
+        }
         controlFlowDepth--;
         indent--;
         doIndent();

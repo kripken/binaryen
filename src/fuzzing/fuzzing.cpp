@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-#include "tools/fuzzing.h"
+#include "fuzzing/fuzzing.h"
+#include "fuzzing/heap-types.h"
 #include "ir/eh-utils.h"
 #include "ir/gc-type-utils.h"
 #include "ir/glbs.h"
@@ -27,11 +28,10 @@
 #include "ir/subtypes.h"
 #include "ir/type-updating.h"
 #include "support/string.h"
-#include "tools/fuzzing/heap-types.h"
 #include "wasm-io.h"
 #include "wasm-type.h"
 
-#include "tools/fuzzing/fuzz-stats.h"
+#include "fuzzing/fuzz-stats.h"
 
 namespace wasm {
 
@@ -4677,9 +4677,8 @@ Expression* TranslateToFuzzReader::makeStringConst() {
     lastWasLeadingSurrogate = false;
   }
   std::stringstream wtf16;
-  // TODO: Use wtf16.view() once we have C++20.
-  String::convertWTF8ToWTF16(wtf16, wtf8.str());
-  return builder.makeStringConst(wtf16.str());
+  String::convertWTF8ToWTF16(wtf16, wtf8.view());
+  return builder.makeStringConst(wtf16.view());
 }
 
 Expression* TranslateToFuzzReader::makeStringConcat() {
