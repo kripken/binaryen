@@ -1193,4 +1193,6 @@ std::ostream& operator<<(std::ostream& o, const BasicBlockConstraintMap& map) {
     });
 }
 
+// TODO in this branch: verify no speed regression
+
 } // namespace wasm::constraint
