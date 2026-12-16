@@ -537,20 +537,21 @@ std::optional<Constraint> fusedApproximateAndTypeUsingPair(
 
   // If we pass two type tests, we can combine them into a stricter one.
   if (aOp == TypeTest && b.op == TypeTest) {
-    if (auto* bType = std::get<Type>(&b.term)) {
-      return Constraint{TypeTest, Type::getGreatestLowerBound(aType, bType)};
+    if (auto* bType = std::get_if<Type>(&b.term)) {
+      return Constraint{TypeTest, {Type::getGreatestLowerBound(aType, *bType)}};
     }
-    // (If we fail two type tests, we can combine them into a weaker one, in
-    // principle, but this loses precision, so we do not do it.)
-
-    // A TypeTest and not being null can be combined into a non-nullable test.
-    auto* bc = std::get_if<Literal>(&b.term);
-    if (bc && bc->isZero() && bOp == Ne) {
-      return Constraint{TypeTest, aType.asNonNullable()};
-    }
-
-    return {};
   }
+  // (If we fail two type tests, we can combine them into a weaker one, in
+  // principle, but this loses precision, so we do not do it.)
+
+  // A TypeTest and not being null can be combined into a non-nullable test.
+  auto* bc = std::get_if<Literal>(&b.term);
+  if (bc && bc->isZero() && b.op == Ne) {
+    return Constraint{TypeTest, {aType.with(NonNullable)}};
+  }
+
+  return {};
+}
 
 // Do an AND on a pair of constraints, looking for a way to fuse them together
 // into a single constraint that represents them both. If we fail, return
