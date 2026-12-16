@@ -443,7 +443,7 @@ Result provesPair(const Constraint& a, const Constraint& b) {
 
   // If a is a constant, that implies things for a TypeTest: we know the type of
   // the constant, and can simply check.
-  if (aConstant) {
+  if (aConstant && aOp == Abstract::Eq) {
     if (b.op == Abstract::TypeTest) {
       return TrueFalse(
         Type::isSubType(aConstant->type, std::get<Type>(b.term)));
@@ -546,7 +546,7 @@ std::optional<Constraint> fusedApproximateAndTypeUsingPair(
 
   // A TypeTest and not being null can be combined into a non-nullable test.
   auto* bc = std::get_if<Literal>(&b.term);
-  if (bc && bc->isZero() && b.op == Ne) {
+  if (aOp == TypeTest && bc && bc->isNull() && b.op == Ne) {
     return Constraint{TypeTest, {aType.with(NonNullable)}};
   }
 
