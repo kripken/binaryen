@@ -443,14 +443,22 @@ Result provesPair(const Constraint& a, const Constraint& b) {
 
   // If a is a constant, that implies things for a TypeTest: we know the type of
   // the constant, and can simply check.
-  if (aConstant && a.op == Abstract::Eq) {
-    if (b.op == Abstract::TypeTest || b.op == Abstract::NotTypeTest) {
-      auto testResult = Type::isSubType(aConstant->type, *bType));
-      if (b.op == Abstract::NotTypeTest) {
+  using namespace Abstract;
+  if (aConstant && a.op == Eq && (b.op == TypeTest || b.op == NotTypeTest)) {
+    // Note that we must handle a Literal with an *inexact* type, which can
+    // happen when we take a reference to an imported function, for example. For
+    if (aConstant->type.isExact()) {
+      // This is the simple case: just test.
+      auto testResult = Type::isSubType(aConstant->type, *bType);
+      if (b.op == NotTypeTest) {
         testResult = !testResult;
       }
       return TrueFalse(testResult);
     }
+
+    // The constant is inexact: the runtime value may be more refined. We can
+    // model it as a TypeTest.
+    return provesTypePair(TypeTest, aConstant->type, b.op, *bType);
   }
 
   if (a.term == b.term) {
