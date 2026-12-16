@@ -789,10 +789,15 @@ TEST(ConstraintTest, TestSelfConstraints) {
   EXPECT_FALSE(map.unreachable);
   EXPECT_TRUE(map.get(0).provesNothing());
 
-  // Adding a contradictory self-constraint ($0 > $0) marks the map unreachable.
-  // TODO
-  // map.approximateAnd(0, {GtS, {Index(0)}});
-  // EXPECT_TRUE(map.unreachable);
+  // Adding a contradictory self-constraint ($0 > $0, $0 != $0) marks the map
+  // unreachable.
+  map.approximateAnd(0, {GtS, {Index(0)}});
+  EXPECT_TRUE(map.unreachable);
+
+  map = BasicBlockConstraintMap();
+  map.setReachable();
+  map.approximateAnd(0, {Ne, {Index(0)}});
+  EXPECT_TRUE(map.unreachable);
 }
 
 TEST(ConstraintTest, ComplexOrRegression) {
@@ -2524,4 +2529,248 @@ TEST(ConstraintTest, TestTypeTest) {
   oss << Constraint{Abstract::TypeTest, {superRef}} << ' '
       << Constraint{Abstract::NotTypeTest, {superRef}};
   EXPECT_FALSE(oss.str().empty());
+}
+
+TEST(ConstraintTest, GeneralizedCombineAndMultiConstraint) {
+  // Equal-term ANDs on locals.
+  Constraint eq1{Eq, {Index(1)}};
+  Constraint ne1{Ne, {Index(1)}};
+  Constraint ltS1{LtS, {Index(1)}};
+  Constraint leS1{LeS, {Index(1)}};
+  Constraint gtS1{GtS, {Index(1)}};
+  Constraint geS1{GeS, {Index(1)}};
+  Constraint ltU1{LtU, {Index(1)}};
+  Constraint leU1{LeU, {Index(1)}};
+  Constraint gtU1{GtU, {Index(1)}};
+  Constraint geU1{GeU, {Index(1)}};
+
+  checkAnd({leS1}, {geS1}, {eq1});
+  checkAnd({leS1}, {ne1}, {ltS1});
+  checkAnd({geS1}, {ne1}, {gtS1});
+  checkAnd({leU1}, {geU1}, {eq1});
+  checkAnd({leU1}, {ne1}, {ltU1});
+  checkAnd({geU1}, {ne1}, {gtU1});
+
+  // Equal-term ORs on locals.
+  checkOr({eq1}, {ltS1}, {leS1});
+  checkOr({eq1}, {gtS1}, {geS1});
+  checkOr({ltS1}, {gtS1}, {ne1});
+  checkOr({eq1}, {ltU1}, {leU1});
+  checkOr({eq1}, {gtU1}, {geU1});
+  checkOr({ltU1}, {gtU1}, {ne1});
+
+  // Exact CyclicSpan intersections on integer constants.
+  // x > 4 && x < 6  =>  x == 5.
+  checkAnd({{GtS, {Literal(int32_t(4))}}},
+           {{LtS, {Literal(int32_t(6))}}},
+           {{Eq, {Literal(int32_t(5))}}});
+  // x >= 5 && x <= 6 && x != 5  =>  x == 6.
+  AndedConstraintSet narrowed{{GeS, {Literal(int32_t(5))}},
+                              {LeS, {Literal(int32_t(6))}},
+                              {Ne, {Literal(int32_t(5))}}};
+  EXPECT_EQ(narrowed, (AndedConstraintSet{{Eq, {Literal(int32_t(6))}}}));
+  EXPECT_EQ(narrowed.getLiteral(), Literal(int32_t(6)));
+
+  // Exact CyclicSpan unions on integer constants.
+  // x == 5 || x <= 4  =>  x <= 5.
+  checkOr({{Eq, {Literal(int32_t(5))}}},
+          {{LeS, {Literal(int32_t(4))}}},
+          {{LeS, {Literal(int32_t(5))}}});
+  // x < 5 || x >= 6  =>  x != 5.
+  checkOr({{LtS, {Literal(int32_t(5))}}},
+          {{GeS, {Literal(int32_t(6))}}},
+          {{Ne, {Literal(int32_t(5))}}});
+  // x == 0 || x == 1  =>  x <=u 1.
+  checkOr({{Eq, {Literal(int32_t(0))}}},
+          {{Eq, {Literal(int32_t(1))}}},
+          {{LeU, {Literal(int32_t(1))}}});
+
+  // Multi-constraint span proving.
+  AndedConstraintSet range5To10{{GeS, {Literal(int32_t(5))}},
+                                {LeS, {Literal(int32_t(10))}}};
+  EXPECT_EQ(range5To10.proves({LeU, {Literal(int32_t(10))}}), True);
+  EXPECT_EQ(range5To10.proves({LtU, {Literal(int32_t(5))}}), False);
+  EXPECT_EQ(range5To10.proves({GtU, {Literal(int32_t(10))}}), False);
+  EXPECT_EQ(range5To10.proves({GeU, {Literal(int32_t(6))}}), Unknown);
+
+  AndedConstraintSet unsigned1To99{{GtU, {Literal(int32_t(0))}},
+                                   {LeU, {Literal(int32_t(99))}}};
+  EXPECT_EQ(unsigned1To99.proves({GtS, {Literal(int32_t(0))}}), True);
+  EXPECT_EQ(unsigned1To99.proves({LeS, {Literal(int32_t(0))}}), False);
+
+  // Mixing a local proven bound (x >u $y => x != 0) with a constant (x <u 2).
+  AndedConstraintSet mixed{{GtU, {Index(1)}}, {LtU, {Literal(int32_t(2))}}};
+  EXPECT_EQ(mixed.proves({Eq, {Literal(int32_t(1))}}), True);
+  EXPECT_EQ(mixed.proves({Eq, {Literal(int32_t(0))}}), False);
+
+  // Multi-constraint contradiction: { x >= 5, x <= 6, x != 5, x != 6 }.
+  AndedConstraintSet multiContra{{GeS, {Literal(int32_t(5))}},
+                                 {LeS, {Literal(int32_t(6))}},
+                                 {Ne, {Literal(int32_t(5))}}};
+  multiContra.approximateAnd({Ne, {Literal(int32_t(6))}});
+  EXPECT_TRUE(multiContra.provesEverything());
+
+  // Incrementing GtS / GtU with upper bound: x > 5 && x < 100, x++ => x > 6 &&
+  // x <= 100.
+  BasicBlockConstraintMap map;
+  map.setReachable();
+  LocalGet get;
+  get.index = 0;
+  get.type = Type::i32;
+  Const one;
+  one.value = Literal(int32_t(1));
+  one.type = Type::i32;
+  Binary add;
+  add.op = AddInt32;
+  add.type = Type::i32;
+  add.left = &get;
+  add.right = &one;
+
+  map.set(0, {{GtS, {Literal(int32_t(5))}}, {LtS, {Literal(int32_t(100))}}});
+  map.set(0, &add);
+  EXPECT_EQ(map.get(0),
+            (AndedConstraintSet{{GtS, {Literal(int32_t(6))}},
+                                {LeS, {Literal(int32_t(100))}}}));
+}
+
+template<typename S, typename U> static void checkExhaustiveIntegerPairs() {
+  constexpr S maxS = std::numeric_limits<S>::max();
+  constexpr S minS = std::numeric_limits<S>::min();
+
+  std::vector<S> constants = {
+    0, 1, 2, 5, maxS - 1, maxS, minS, minS + 1, S(-2), S(-1)};
+  std::vector<S> witnesses = {0,
+                              1,
+                              2,
+                              3,
+                              4,
+                              5,
+                              6,
+                              100,
+                              maxS - 2,
+                              maxS - 1,
+                              maxS,
+                              minS,
+                              minS + 1,
+                              minS + 2,
+                              S(-100),
+                              S(-3),
+                              S(-2),
+                              S(-1)};
+
+  auto evalConstraint = [](const Constraint& c, S x) -> bool {
+    S y = static_cast<S>(std::get<Literal>(c.term).getUnsigned());
+    U ux = static_cast<U>(x);
+    U uy = static_cast<U>(y);
+    switch (c.op) {
+      case Eq:
+        return x == y;
+      case Ne:
+        return x != y;
+      case LtS:
+        return x < y;
+      case LeS:
+        return x <= y;
+      case GtS:
+        return x > y;
+      case GeS:
+        return x >= y;
+      case LtU:
+        return ux < uy;
+      case LeU:
+        return ux <= uy;
+      case GtU:
+        return ux > uy;
+      case GeU:
+        return ux >= uy;
+      default:
+        WASM_UNREACHABLE("unexpected op");
+    }
+  };
+
+  auto evalSet = [&](const AndedConstraintSet& set, S x) -> bool {
+    if (set.provesEverything()) {
+      return false;
+    }
+    for (auto& c : set) {
+      if (!evalConstraint(c, x)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  std::vector<Constraint> all;
+  for (auto op : {Eq, Ne, LtS, LeS, GtS, GeS, LtU, LeU, GtU, GeU}) {
+    for (S val : constants) {
+      all.push_back(Constraint{op, {Literal(val)}});
+    }
+  }
+
+  // Verify getSpans() against direct evaluation on all witnesses.
+  for (auto& c : all) {
+    auto spans = c.getSpans();
+    ASSERT_TRUE(spans.has_value());
+    for (S v : witnesses) {
+      uint64_t uv = static_cast<U>(v);
+      bool inSpans = false;
+      for (auto& sp : *spans) {
+        if (uv >= sp.min && uv <= sp.max) {
+          inSpans = true;
+        }
+      }
+      ASSERT_EQ(inSpans, evalConstraint(c, v));
+    }
+  }
+
+  // Verify proves, approximateAnd, and approximateOr on every pair (a, b).
+  for (auto& a : all) {
+    AndedConstraintSet setA{a};
+    for (auto& b : all) {
+      bool allImply = true;
+      bool disjoint = true;
+      bool anyOr = false;
+      for (S v : witnesses) {
+        bool av = evalConstraint(a, v);
+        bool bv = evalConstraint(b, v);
+        if (av && !bv) {
+          allImply = false;
+        }
+        if (av && bv) {
+          disjoint = false;
+        }
+        if (av || bv) {
+          anyOr = true;
+        }
+      }
+
+      // 1. proves() must be exact.
+      Result expected = allImply ? True : disjoint ? False : Unknown;
+      ASSERT_EQ(setA.proves(b), expected);
+
+      // 2. approximateAnd(a, b) must be exact (since MaxConstraints >= 2).
+      AndedConstraintSet anded = setA;
+      anded.approximateAnd(b);
+      ASSERT_EQ(anded.provesEverything(), disjoint);
+      for (S v : witnesses) {
+        ASSERT_EQ(evalSet(anded, v),
+                  evalConstraint(a, v) && evalConstraint(b, v));
+      }
+
+      // 3. approximateOr(a, b) must be sound: (a || b) => result.
+      AndedConstraintSet ored = setA;
+      ored.approximateOr(AndedConstraintSet{b});
+      ASSERT_EQ(ored.provesEverything(), !anyOr);
+      for (S v : witnesses) {
+        if (evalConstraint(a, v) || evalConstraint(b, v)) {
+          ASSERT_TRUE(evalSet(ored, v));
+        }
+      }
+    }
+  }
+}
+
+TEST(ConstraintTest, ExhaustiveIntegerPairs) {
+  checkExhaustiveIntegerPairs<int32_t, uint32_t>();
+  checkExhaustiveIntegerPairs<int64_t, uint64_t>();
 }
