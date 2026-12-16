@@ -443,9 +443,9 @@ Result provesPair(const Constraint& a, const Constraint& b) {
 
   // If a is a constant, that implies things for a TypeTest: we know the type of
   // the constant, and can simply check.
-  if (aConstant && aOp == Abstract::Eq) {
+  if (aConstant && a.op == Abstract::Eq) {
     if (b.op == Abstract::TypeTest || b.op == Abstract::NotTypeTest) {
-      auto testResult = Type::isSubType(aConstant->type, std::get<Type>(b.term)));
+      auto testResult = Type::isSubType(aConstant->type, *bType));
       if (b.op == Abstract::NotTypeTest) {
         testResult = !testResult;
       }
