@@ -461,6 +461,9 @@ Result provesPair(const Constraint& a, const Constraint& b) {
     return provesTypePair(TypeTest, aConstant->type, b.op, *bType);
   }
 
+  // We can also infer non-nullability from a TypeTest, if it rules out a null.
+  // TODO: and put in a function with the aobbeve
+
   if (a.term == b.term) {
     return provesTermEqualPair(a.op, b.op);
   }
