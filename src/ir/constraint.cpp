@@ -537,7 +537,7 @@ std::optional<Constraint> fusedApproximateAndTypeUsingPair(
 
   // If we pass two type tests, we can combine them into a stricter one.
   if (aOp == TypeTest && b.op == TypeTest) {
-    auto* bType = std::get<Type>(&b.term)) {
+    if (auto* bType = std::get<Type>(&b.term)) {
       return Constraint{TypeTest, Type::getGreatestLowerBound(aType, bType)};
     }
     // (If we fail two type tests, we can combine them into a weaker one, in
