@@ -445,9 +445,11 @@ Result provesPair(const Constraint& a, const Constraint& b) {
   // the constant, and can simply check.
   if (aConstant) {
     if (b.op == Abstract::TypeTest) {
-      return TrueFalse(Type::isSubType(aConstant->type, std::get<Type>(b.term)));
+      return TrueFalse(
+        Type::isSubType(aConstant->type, std::get<Type>(b.term)));
     } else if (b.op == Abstract::NotTypeTest) {
-      return TrueFalse(!Type::isSubType(aConstant->type, std::get<Type>(b.term)));
+      return TrueFalse(
+        !Type::isSubType(aConstant->type, std::get<Type>(b.term)));
     }
   }
 
@@ -529,25 +531,26 @@ std::optional<Constraint> fusedApproximateAndTermEqualPair(
   return {};
 }
 
-std::optional<Constraint> fusedApproximateAndTypeUsingPair(const Abstract::Op aOp, Type aType, const Constraint& b) {
+std::optional<Constraint> fusedApproximateAndTypeUsingPair(
+  const Abstract::Op aOp, Type aType, const Constraint& b) {
   using namespace Abstract;
 
   // If we pass two type tests, we can combine them into a stricter one.
   if (aOp == TypeTest && b.op == TypeTest) {
     auto* bType = std::get<Type>(&b.term)) {
-    return Constraint{TypeTest, Type::getGreatestLowerBound(aType, bType)};
-  }
-  // (If we fail two type tests, we can combine them into a weaker one, in
-  // principle, but this loses precision, so we do not do it.)
+      return Constraint{TypeTest, Type::getGreatestLowerBound(aType, bType)};
+    }
+    // (If we fail two type tests, we can combine them into a weaker one, in
+    // principle, but this loses precision, so we do not do it.)
 
-  // A TypeTest and not being null can be combined into a non-nullable test.
-  auto* bc = std::get_if<Literal>(&b.term);
-  if (bc && bc->isZero() && bOp == Ne) {
-    return Constraint{TypeTest, aType.asNonNullable()};
-  }
+    // A TypeTest and not being null can be combined into a non-nullable test.
+    auto* bc = std::get_if<Literal>(&b.term);
+    if (bc && bc->isZero() && bOp == Ne) {
+      return Constraint{TypeTest, aType.asNonNullable()};
+    }
 
-  return {};
-}
+    return {};
+  }
 
 // Do an AND on a pair of constraints, looking for a way to fuse them together
 // into a single constraint that represents them both. If we fail, return
