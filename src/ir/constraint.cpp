@@ -269,7 +269,7 @@ provesHalfTypePair(const Constraint& a, const constraint &b) {
 
   // We can also infer non-nullability from a TypeTest, which is useful when b
   // is null.
-  if (aType->isNonNullableRef() && bConstant && bConstant->isNull() && ) {
+  if (aType->isNonNullableRef() && bConstant && bConstant->isNull()) {
     if (b.op == Eq) {
       // b claims we are equal to null, but the non-null test proves the
       // opposite.
