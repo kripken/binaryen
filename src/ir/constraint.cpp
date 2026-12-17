@@ -612,7 +612,9 @@ std::optional<Constraint> fusedApproximateAndPair(const Constraint& a,
 
   // Comparisons of one or type types (TypeTest / NotTypeTest).
   if (auto* aType = std::get_if<Type>(&a.term)) {
-    return fusedApproximateAndTypeUsingPair(a.op, *aType, b);
+    if (auto result = fusedApproximateAndTypeUsingPair(a.op, *aType, b)) {
+      return result;
+    }
   }
 
   if (!recursing) {
