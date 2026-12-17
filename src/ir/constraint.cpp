@@ -237,6 +237,50 @@ provesTypePair(Abstract::Op aOp, Type aType, Abstract::Op bOp, Type bType) {
   return Unknown;
 }
 
+// Evaluate whether a => b, where one but not both is a TypeTest /
+// NotTypeTest operation.
+Result
+provesHalfTypePair(const Constraint& a, const constraint &b) {
+  using namespace Abstract;
+
+  auto* aConstant = std::get_if<Literal>(&a.term);
+  auto* bConstant = std::get_if<Literal>(&b.term);
+  auto* aType = std::get_if<Type>(&a.term);
+  auto* bType = std::get_if<Type>(&b.term);
+
+  // If a is a constant, then b is a type test, and a's type may allow us to
+  // infer: we know the type of the constant, and can simply check.
+  if (aConstant && a.op == Eq) {
+    // Note that we must handle a Literal with an *inexact* type, which can
+    // happen when we take a reference to an imported function, for example. For
+    if (aConstant->type.isExact()) {
+      // This is the simple case: just test.
+      auto testResult = Type::isSubType(aConstant->type, *bType);
+      if (b.op == NotTypeTest) {
+        testResult = !testResult;
+      }
+      return TrueFalse(testResult);
+    }
+
+    // The constant is inexact: the runtime value may be more refined. We can
+    // model it as a TypeTest.
+    return provesTypePair(TypeTest, aConstant->type, b.op, *bType);
+  }
+
+  // We can also infer non-nullability from a TypeTest, when b is a null.
+  if (bConstant && bConstant->isNull() && aType->isNonNullableRef()) {
+    if (b.op == Eq) {
+      // `b` is null. The non-null test proves the value is not null.
+      return False;
+    } else if (b.op == Ne) {
+      // `b` is not null. A non-null test proves that.
+      return True;
+    }
+  }
+
+  return Unknown;
+}
+
 // Evaluate whether a => b, where a and b are operations on constants.
 Result provesConstantPair(Abstract::Op aOp,
                           const Literal& aConstant,
@@ -378,6 +422,12 @@ Result provesPair(const Constraint& a, const Constraint& b) {
   if (aType && bType) {
     return provesTypePair(a.op, *aType, b.op, *bType);
   }
+  if (aType || bType) {
+    auto result = provesHalfTypePair(a, b);
+    if (result != Unknown) {
+      return result;
+    }
+  }
 
   // Comparisons of two constants.
   auto* aConstant = std::get_if<Literal>(&a.term);
@@ -440,29 +490,6 @@ Result provesPair(const Constraint& a, const Constraint& b) {
       }
     }
   }
-
-  // If a is a constant, that implies things for a TypeTest: we know the type of
-  // the constant, and can simply check.
-  using namespace Abstract;
-  if (aConstant && a.op == Eq && (b.op == TypeTest || b.op == NotTypeTest)) {
-    // Note that we must handle a Literal with an *inexact* type, which can
-    // happen when we take a reference to an imported function, for example. For
-    if (aConstant->type.isExact()) {
-      // This is the simple case: just test.
-      auto testResult = Type::isSubType(aConstant->type, *bType);
-      if (b.op == NotTypeTest) {
-        testResult = !testResult;
-      }
-      return TrueFalse(testResult);
-    }
-
-    // The constant is inexact: the runtime value may be more refined. We can
-    // model it as a TypeTest.
-    return provesTypePair(TypeTest, aConstant->type, b.op, *bType);
-  }
-
-  // We can also infer non-nullability from a TypeTest, if it rules out a null.
-  // TODO: and put in a function with the aobbeve
 
   if (a.term == b.term) {
     return provesTermEqualPair(a.op, b.op);
